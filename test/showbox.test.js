@@ -272,6 +272,118 @@ test('showboxShareKey warns and returns null on non-OK HTTP status and fetch err
   }
 });
 
+/* ---------------- Cloudflare bypass: layered bridge resolver ---------------- */
+
+test('shareBridgeEndpoints orders relay -> default -> origin, with Host header on origin', () => {
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  try {
+    delete globalThis.SCRAPER_SETTINGS;
+    let eps = sb.shareBridgeEndpoints(4059, 1);
+    assert.equal(eps.length, 2, 'no relay configured -> default + origin only');
+    assert.equal(eps[0].label, 'default');
+    assert.equal(eps[0].url, 'https://www.showbox.media/index/share_link?id=4059&type=1');
+    assert.equal(eps[0].headers.Referer, 'https://www.showbox.media/');
+    assert.equal(eps[1].label, 'origin');
+    assert.equal(eps[1].url, 'https://40.160.33.57/index/share_link?id=4059&type=1');
+    assert.equal(eps[1].headers.Host, 'www.showbox.media', 'origin layer must spoof the Host header');
+
+    globalThis.SCRAPER_SETTINGS = { shareBridgeUrl: 'https://relay.example.com/bridge' };
+    eps = sb.shareBridgeEndpoints(4059, 1);
+    assert.deepEqual(eps.map(e => e.label), ['relay', 'default', 'origin'], 'relay tried first when configured');
+    assert.equal(eps[0].url, 'https://relay.example.com/bridge?id=4059&type=1');
+    assert.equal(eps[0].headers.Referer, 'https://relay.example.com/');
+
+    // relay identical to the default bridge -> no duplicate layer
+    globalThis.SCRAPER_SETTINGS = { shareBridgeUrl: 'https://www.showbox.media/index/share_link' };
+    eps = sb.shareBridgeEndpoints(4059, 1);
+    assert.deepEqual(eps.map(e => e.label), ['default', 'origin']);
+  } finally {
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});
+
+test('showboxShareKey falls back to the origin layer when the default bridge is Cloudflare-challenged', async () => {
+  const realFetch = global.fetch;
+  const realWarn = console.warn;
+  const calls = [];
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(' '));
+  global.fetch = async (url, opts) => {
+    const u = String(url);
+    calls.push({ url: u, headers: (opts && opts.headers) || {} });
+    if (u.includes('www.showbox.media')) {
+      // Cloudflare managed challenge: 403 + HTML body
+      return { ok: false, status: 403, json: async () => { throw new Error('not json'); } };
+    }
+    if (u.includes('40.160.33.57')) {
+      return { ok: true, status: 200, json: async () => ({ code: 1, msg: 'success', data: { link: 'https://www.febbox.com/share/ORIGIN99' } }) };
+    }
+    return { ok: false, status: 404, json: async () => null };
+  };
+  try {
+    const diag = {};
+    const key = await sb.showboxShareKey(4059, 1, diag);
+    assert.equal(key, 'ORIGIN99', 'origin layer must resolve the share key when CF blocks the default bridge');
+    assert.equal(calls.length, 2, 'default tried first, then origin');
+    assert.ok(calls[0].url.includes('www.showbox.media/index/share_link'));
+    assert.ok(calls[1].url.includes('40.160.33.57/index/share_link'));
+    assert.equal(calls[1].headers.Host, 'www.showbox.media', 'origin request carries the Host header');
+    assert.equal(diag.error, null);
+    assert.equal(diag.via, 'origin');
+    assert.ok(warnings.some(w => w.includes('[default] failed') && w.includes('HTTP 403')), 'default-layer failure is logged');
+  } finally {
+    global.fetch = realFetch;
+    console.warn = realWarn;
+  }
+});
+
+test('showboxShareKey returns null with aggregated per-layer diagnostics when every layer fails', async () => {
+  const realFetch = global.fetch;
+  const realWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(' '));
+  global.fetch = async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }); };
+  try {
+    const diag = {};
+    const key = await sb.showboxShareKey(4059, 1, diag);
+    assert.equal(key, null);
+    assert.match(diag.error, /share bridge failed at all 2 layer/);
+    assert.match(diag.error, /default: fetch failed \(ECONNREFUSED\)/);
+    assert.match(diag.error, /origin: fetch failed \(ECONNREFUSED\)/);
+  } finally {
+    global.fetch = realFetch;
+    console.warn = realWarn;
+  }
+});
+
+test('showboxStreams completes end-to-end via the origin layer when the default bridge is CF-blocked', async () => {
+  const realFetch = global.fetch;
+  const routes = [
+    { match: 'shegu.net', res: { code: 0, data: [{ id: 4059, box_type: 1, title: 'Inception' }] } },
+    { match: 'www.showbox.media/index/share_link', res: { ok: false, status: 403 } }, // CF challenge (handled below)
+    { match: '40.160.33.57', res: { code: 1, data: { link: 'https://www.febbox.com/share/CFBYPASS' } } },
+    { match: 'file_share_list', res: { code: 1, data: { file_list: [{ name: 'Inception.2010.1080p.BluRay.mkv', fid: 'f1', is_dir: 0 }] } } },
+    { match: 'video_quality_list', res: { html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/1080.m3u8" data-quality="1080p"><span class="name">1080p</span></div>' } }
+  ];
+  global.fetch = async (url, opts) => {
+    const u = String(url);
+    for (const r of routes) {
+      if (u.includes(r.match)) {
+        if (r.res && r.res.ok === false) return { ok: false, status: r.res.status, json: async () => { throw new Error('challenge html'); } };
+        return { ok: true, status: 200, json: async () => r.res, text: async () => JSON.stringify(r.res) };
+      }
+    }
+    return { ok: false, status: 404, json: async () => null };
+  };
+  try {
+    const streams = await sb.showboxStreams({ titles: ['Inception'], year: 2010, mediaType: 'movie', tmdbId: '27205' }, 'movie');
+    assert.ok(streams.length >= 1, 'streams resolve through the origin fallback');
+    assert.ok(streams[0].url.includes('cdn.febcloud.com'));
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
 /* ---------------- manifest.json & onSettings ---------------- */
 
 test('manifest.json enables hasSettings on showbox scraper', () => {
@@ -355,7 +467,7 @@ test('debugMode returns diagnostic item for missing TMDB key, bridge HTTP 403, a
     out = await sb.getStreams('27205', 'movie');
     assert.equal(out.length, 0);
 
-    // (b) Bridge HTTP 403
+    // (b) Bridge HTTP 403 (all layers challenged/blocked)
     globalThis.SCRAPER_SETTINGS = { febboxCookie: SECRET_COOKIE, debugMode: true };
     global.fetch = async (url) => {
       const u = String(url);
@@ -365,8 +477,10 @@ test('debugMode returns diagnostic item for missing TMDB key, bridge HTTP 403, a
     out = await sb.showboxStreams({ titles: ['Inception'] }, 'movie');
     assert.equal(out.length, 1);
     assert.ok(out[0].name.startsWith('Debug: '));
-    assert.match(out[0].name, /bridge HTTP 403/);
-    assert.match(out[0].title, /bridge HTTP 403/);
+    // aggregated diagnostics must name every failed layer (default + origin) with its status
+    assert.match(out[0].name, /share bridge failed at all 2 layer/);
+    assert.match(out[0].name, /default: HTTP 403/);
+    assert.match(out[0].name, /origin: HTTP 403/);
     assert.ok(!out[0].name.includes(SECRET_COOKIE));
     assert.ok(!out[0].title.includes(SECRET_COOKIE));
 

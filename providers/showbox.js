@@ -437,18 +437,81 @@ function febCookieHeader(cookie) {
 
 var DEFAULT_SHARE_BRIDGE_URL = 'https://www.showbox.media/index/share_link';
 
-function shareBridgeUrl() {
+// Cloudflare bypass: showbox.media sits behind a Cloudflare managed challenge that
+// blocks non-browser clients on many networks — including some residential ISPs
+// (every path/method/UA on the zone is challenged; verified from a Vietnamese
+// consumer line). The origin server (SafeLine WAF in front of the app) serves the same API and picks
+// the virtual host by the Host header, so requesting the origin IP directly with
+// Host: www.showbox.media bypasses Cloudflare entirely.
+// Caveat: without a matching SNI the origin presents a self-signed fallback certificate,
+// so strict-TLS clients (current Nuvio OkHttp / Node fetch) reject the handshake — that
+// attempt then fails fast and the resolver falls through to the next layer.
+var SHARE_BRIDGE_ORIGIN_IP = '40.160.33.57';
+var SHARE_BRIDGE_ORIGIN_HOST = 'www.showbox.media';
+
+// Normalize a user-configured relay/bridge URL (trailing slashes, origin-only form).
+function configuredShareRelay() {
   try {
     var st = globalThis.SCRAPER_SETTINGS || {};
     var raw = st.shareBridgeUrl ? String(st.shareBridgeUrl).trim() : '';
-    if (!raw) return DEFAULT_SHARE_BRIDGE_URL;
+    if (!raw) return '';
     var cleaned = raw.replace(/\/+$/, '');
     if (/^https?:\/\/[^\/]+$/i.test(cleaned)) {
       return cleaned + '/index/share_link';
     }
     return cleaned;
   } catch (e) { /* ignore */ }
-  return DEFAULT_SHARE_BRIDGE_URL;
+  return '';
+}
+
+function shareBridgeUrl() {
+  return configuredShareRelay() || DEFAULT_SHARE_BRIDGE_URL;
+}
+
+// Build the ordered list of bridge endpoints for one share-key lookup.
+// Layers, in priority order:
+//   1. relay   — user-configured SCRAPER_SETTINGS.shareBridgeUrl (tried first when set;
+//                configure a host that can reach showbox.media on your behalf)
+//   2. default — the Cloudflare-fronted showbox.media bridge (works on permissive networks)
+//   3. origin  — direct-to-origin IP with Host header (bypasses Cloudflare; needs lenient TLS)
+function shareBridgeEndpoints(id, boxType) {
+  var query = 'id=' + encodeURIComponent(id) + '&type=' + encodeURIComponent(boxType);
+  var endpoints = [];
+
+  function sep(u) { return u.indexOf('?') >= 0 ? '&' : '?'; }
+  function refererFor(u) {
+    var m = u.match(/^(https?:\/\/[^\/]+)/i);
+    return m ? (m[1] + '/') : 'https://www.showbox.media/';
+  }
+
+  var relay = configuredShareRelay();
+  // A relay equal to the default bridge adds nothing — collapse it into the default layer.
+  if (relay && relay !== DEFAULT_SHARE_BRIDGE_URL) {
+    endpoints.push({
+      label: 'relay',
+      url: relay + sep(relay) + query,
+      headers: { 'User-Agent': FEB_UA, 'Accept': 'application/json', 'Referer': refererFor(relay) }
+    });
+  }
+
+  endpoints.push({
+    label: 'default',
+    url: DEFAULT_SHARE_BRIDGE_URL + '?' + query,
+    headers: { 'User-Agent': FEB_UA, 'Accept': 'application/json', 'Referer': 'https://www.showbox.media/' }
+  });
+
+  endpoints.push({
+    label: 'origin',
+    url: 'https://' + SHARE_BRIDGE_ORIGIN_IP + '/index/share_link?' + query,
+    headers: {
+      'User-Agent': FEB_UA,
+      'Accept': 'application/json',
+      'Referer': 'https://www.showbox.media/',
+      'Host': SHARE_BRIDGE_ORIGIN_HOST
+    }
+  });
+
+  return endpoints;
 }
 
 function debugEnabled() {
@@ -495,39 +558,54 @@ function formatErr(e) {
   return msg;
 }
 
-// Bridge: ShowBox id -> FebBox share key. showbox.media is Cloudflare-challenged; may fail on-plain HTTP.
-async function showboxShareKey(id, boxType, diag) {
-  var base = shareBridgeUrl();
-  var sep = base.indexOf('?') >= 0 ? '&' : '?';
-  var url = base + sep + 'id=' + encodeURIComponent(id) + '&type=' + encodeURIComponent(boxType);
-  var originMatch = base.match(/^(https?:\/\/[^\/]+)/i);
-  var referer = originMatch ? (originMatch[1] + '/') : 'https://www.showbox.media/';
+// One bridge endpoint attempt. Returns { key, error } — never throws.
+async function fetchBridgeEndpoint(ep) {
   try {
-    var res = await fetch(url, {
-      headers: { 'User-Agent': FEB_UA, 'Accept': 'application/json', 'Referer': referer }
-    });
+    var res = await fetch(ep.url, { headers: ep.headers });
     if (!res.ok) {
-      var httpErr = 'bridge HTTP ' + res.status + ' (' + base + ')';
-      if (diag) diag.error = httpErr;
-      console.warn('ShowBox: share ' + httpErr);
-      return null;
+      // Cloudflare challenge pages come back as 403 + HTML; res.json() would throw.
+      return { key: null, error: 'HTTP ' + res.status + ' (' + ep.url + ')' };
     }
     var data = await res.json();
     var link = data && data.data && data.data.link;
     if (!link) {
-      var noLinkErr = 'bridge returned no link (' + base + ')';
-      if (diag) diag.error = noLinkErr;
-      console.warn('ShowBox: share ' + noLinkErr);
-      return null;
+      var detail = '';
+      if (data && (data.code != null || data.msg)) {
+        detail = ' code=' + data.code + (data.msg ? ' msg=' + data.msg : '');
+      }
+      return { key: null, error: 'no link in response' + detail + ' (' + ep.url + ')' };
     }
     var parts = String(link).split('/');
-    return parts[parts.length - 1] || null;
+    var key = parts[parts.length - 1] || null;
+    return key ? { key: key, error: null } : { key: null, error: 'empty link (' + ep.url + ')' };
   } catch (e) {
-    var fetchErr = 'bridge failed: ' + formatErr(e) + ' (' + base + ')';
-    if (diag) diag.error = fetchErr;
-    console.warn('ShowBox: share ' + fetchErr);
-    return null;
+    return { key: null, error: formatErr(e) + ' (' + ep.url + ')' };
   }
+}
+
+// Bridge: ShowBox id -> FebBox share key. showbox.media is Cloudflare-challenged on many
+// networks, so try each endpoint layer (relay -> default -> origin) until one succeeds.
+async function showboxShareKey(id, boxType, diag) {
+  var endpoints = shareBridgeEndpoints(id, boxType);
+  var failures = [];
+  for (var i = 0; i < endpoints.length; i++) {
+    var ep = endpoints[i];
+    var result = await fetchBridgeEndpoint(ep);
+    if (result.key) {
+      if (diag) {
+        diag.error = null;
+        if (ep.label !== 'default') diag.via = ep.label;
+      }
+      if (ep.label !== 'default') console.log('ShowBox: share bridge resolved via ' + ep.label + ' layer');
+      return result.key;
+    }
+    failures.push(ep.label + ': ' + result.error);
+    console.warn('ShowBox: share bridge [' + ep.label + '] failed — ' + result.error);
+  }
+  var err = 'share bridge failed at all ' + endpoints.length + ' layer(s): ' + failures.join(' | ');
+  if (diag) diag.error = err;
+  console.warn('ShowBox: ' + err);
+  return null;
 }
 
 async function febFileList(shareKey, parentId, cookie, diag) {
@@ -842,9 +920,9 @@ async function onSettings() {
     {
       type: 'text',
       key: 'shareBridgeUrl',
-      label: 'Share Bridge URL (optional)',
-      description: 'Override the default https://www.showbox.media/index/share_link bridge if blocked on your network.',
-      placeholder: 'https://www.showbox.media/index/share_link'
+      label: 'Share Bridge Relay URL (optional)',
+      description: 'The default bridge (showbox.media/index/share_link) is behind a Cloudflare challenge that blocks some networks. The plugin already falls back to a direct-to-origin endpoint automatically; if that is still blocked on your network, point this at a relay you control that can reach showbox.media (it is tried BEFORE the default bridge).',
+      placeholder: 'https://your-relay.example.com/index/share_link'
     },
     {
       type: 'text',
@@ -891,6 +969,8 @@ if (typeof module !== 'undefined' && module.exports) {
     showboxMovieDetail: showboxMovieDetail,
     showboxShowDetail: showboxShowDetail,
     shareBridgeUrl: shareBridgeUrl,
+    shareBridgeEndpoints: shareBridgeEndpoints,
+    fetchBridgeEndpoint: fetchBridgeEndpoint,
     showboxShareKey: showboxShareKey,
     febFileList: febFileList,
     febVideoQualities: febVideoQualities

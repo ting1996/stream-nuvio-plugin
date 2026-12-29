@@ -28,19 +28,58 @@ A FebBox `ui` cookie is required for full quality and quota (including 4K):
 2. Open DevTools (`F12`) → **Application** → **Cookies** → `https://www.febcloud.com` (or `https://www.febbox.com`) and copy the value of the **`ui`** cookie.
 3. Do not log out (keeps the session token valid). In Nuvio, open **Settings → Plugins → Stream Nuvio Plugin → ShowBox / FebBox (4K international) → ⚙️ Settings**:
    - **FebBox / FebCloud Cookie (ui)**: paste the `ui` cookie value (both raw value and `ui=...` prefix are accepted — the plugin normalizes it automatically).
-   - **Share Bridge URL** *(optional)*: overrides the default `https://www.showbox.media/index/share_link` bridge endpoint (if you provide only an origin like `https://mirror.example.com`, `/index/share_link` is appended automatically).
+   - **Share Bridge Relay URL** *(optional)*: the default bridge (`https://www.showbox.media/index/share_link`) is Cloudflare-challenged on some networks; the plugin already falls back to a direct-to-origin endpoint automatically. If both are blocked on your network, point this at a relay you control that can reach `showbox.media` (it is tried before the default bridge; an origin-only value like `https://mirror.example.com` gets `/index/share_link` appended automatically). See **Cloudflare Bridge & Bypass Layers** below.
 
 ## Flow
 
 `TMDB id` → title lookup (TMDB, original title first) → ShowBox search (`mbpapi.shegu.net`, 3DES+MD5 signed) → share bridge (`showbox.media/index/share_link`) → FebBox share key → `febbox.com/file_share_list` → `video_quality_list` → per-quality stream URLs.
 
-## Cloudflare Bridge Caveat
+## Cloudflare Bridge & Bypass Layers
 
-`showbox.media/index/share_link` is protected by a Cloudflare JS challenge (direct `curl` / Node requests from outside are typically blocked). Residential IPs / on-device app stacks may pass. If no streams appear:
+`showbox.media/index/share_link` (the share bridge) sits behind a **Cloudflare managed
+challenge** (`cf-mitigated: challenge`). Every path, method and user agent on the
+`showbox.media` zone is challenged from many networks — datacenter/VPN IPs *and some
+residential ISPs* (verified from a Vietnamese consumer line). Plain HTTP clients (and the
+plugin's runtime) cannot solve the JS challenge, so the bridge returns `403` there.
 
-- Check **Settings → Plugin Tester** logs.
-- If `shareKey` is `null` or the bridge fails, check the `ShowBox: share bridge ...` warning in the logs (HTTP status vs. network error such as `ECONNREFUSED`). If `showbox.media` is blocked or unreachable from your network, you can try a VPN, alternate DNS, or configure `SCRAPER_SETTINGS.shareBridgeUrl` to point at a reachable mirror/relay.
+The plugin resolves the bridge through **ordered fallback layers** (first success wins):
+
+1. **Relay** *(optional)* — if you set **Share Bridge Relay URL** in the plugin settings,
+   it is tried first. Point it at a host you control that can reach `showbox.media`
+   (small VPS, Cloudflare Worker, home server, …). It must accept
+   `GET /index/share_link?id=<id>&type=<type>` and return the same JSON
+   (`{"code":1,"data":{"link":"https://www.febbox.com/share/<key>"}}`).
+2. **Default** — `https://www.showbox.media/index/share_link` (works on permissive networks).
+3. **Origin** — direct request to the origin server IP (`40.160.33.57`, a SafeLine WAF in
+   front of the app) with `Host: www.showbox.media`. The origin routes virtual hosts by the
+   Host header, so this bypasses Cloudflare entirely. *Caveat:* without a matching SNI the
+   origin presents a self-signed fallback certificate, so strict-TLS clients (current Nuvio
+   OkHttp / Node fetch) reject the handshake — the layer then fails fast and harmlessly.
+
+If all layers fail, enable **Debug Mode** in the plugin settings: the diagnostic stream item
+lists the per-layer failure (e.g. `default: HTTP 403 (…) | origin: …`). In that case,
+configure a relay (layer 1) or try a different network/VPN.
+
+### Ready-made relay (recommended when Cloudflare blocks your network)
+
+`relay/server.cjs` is a tiny Node script that forwards the bridge request straight to the
+origin server (Host header + TLS verification off), so **Cloudflare is never involved** —
+it works from any VPS / home server even when its own IP would be challenged:
+
+```bash
+node relay/server.cjs 8788          # listens on :8788 (open the port in your firewall)
+```
+
+Then in Nuvio → Settings → Plugins → ShowBox / FebBox → Settings set
+**Share Bridge Relay URL** = `http://<relay-host>:8788/index/share_link`.
+The plugin tries the relay before the default bridge and falls back automatically if the
+relay is unreachable. Put the relay behind nginx/TLS (or a tunnel) if you expose it publicly.
+
+Other notes:
+
 - If a `shareKey` is returned but no streams appear, check your `febboxCookie` or content availability.
+- The ShowBox catalog API itself (`mbpapi.shegu.net`) is **not** Cloudflare-challenged — only
+  the `showbox.media` web bridge is. Search/detail/FebCloud steps are unaffected.
 
 ## Technical Notes
 
