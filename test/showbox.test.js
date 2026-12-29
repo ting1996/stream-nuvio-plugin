@@ -558,3 +558,157 @@ test('debugMode returns diagnostic item for missing TMDB key, bridge HTTP 403, a
     globalThis.SCRAPER_SETTINGS = prevSettings;
   }
 });
+
+/* ---------------- formatFileSize, parseSizeToBytes, parseReleaseInfo ---------------- */
+
+test('formatFileSize normalizes units and formats byte counts', () => {
+  assert.equal(sb.formatFileSize('3.61GB'), '3.61 GB');
+  assert.equal(sb.formatFileSize('960.6 mb'), '960.6 MB');
+  assert.equal(sb.formatFileSize(1073741824), '1.00 GB');
+  assert.equal(sb.formatFileSize('51518131241'), '48.0 GB');
+  assert.equal(sb.formatFileSize(524288000), '500.0 MB');
+  assert.equal(sb.formatFileSize(2048), '2 KB');
+  assert.equal(sb.formatFileSize(''), '');
+  assert.equal(sb.formatFileSize(null), '');
+  assert.equal(sb.formatFileSize(0), '');
+});
+
+test('parseSizeToBytes converts size labels to comparable bytes', () => {
+  assert.ok(sb.parseSizeToBytes('48 GB') > sb.parseSizeToBytes('3.6 GB'));
+  assert.ok(sb.parseSizeToBytes('1.2 GB') > sb.parseSizeToBytes('960 MB'));
+  assert.equal(sb.parseSizeToBytes(''), 0);
+  assert.equal(sb.parseSizeToBytes('invalid'), 0);
+});
+
+test('parseReleaseInfo extracts resolution, source, video codec, HDR, audio, and container', () => {
+  assert.deepEqual(
+    sb.parseReleaseInfo('Inception.2010.2160p.BluRay.REMUX.HEVC.DV.HDR10+.TrueHD.7.1.Atmos-FGT.mkv'),
+    {
+      resolution: '4K',
+      source: 'REMUX',
+      videoCodec: 'HEVC',
+      hdr: 'DV · HDR10+',
+      audio: 'TrueHD 7.1 Atmos',
+      container: 'MKV'
+    }
+  );
+  assert.deepEqual(
+    sb.parseReleaseInfo('Movie.2024.1080p.WEB-DL.DDP5.1.H.264.mkv'),
+    {
+      resolution: '1080p',
+      source: 'WEB-DL',
+      videoCodec: 'H.264',
+      hdr: '',
+      audio: 'EAC3 5.1',
+      container: 'MKV'
+    }
+  );
+  assert.deepEqual(
+    sb.parseReleaseInfo('Film.2023.2160p.UHD.BluRay.AV1.DTS-HD.MA.5.1.mkv'),
+    {
+      resolution: '4K',
+      source: 'BluRay',
+      videoCodec: 'AV1',
+      hdr: '',
+      audio: 'DTS-HD MA 5.1',
+      container: 'MKV'
+    }
+  );
+});
+
+test('parseFileQualities extracts nested size markup and normalizes spacing', () => {
+  const html = [
+    '<div class="file_quality" data-url="https://cdn.febcloud.com/v/org.mkv" data-quality="ORG">',
+    '<span class="name">ORG</span><div class="file_size"><span>47.98GB</span></div></div>'
+  ].join('');
+  const out = sb.parseFileQualities(html);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].size, '47.98 GB');
+});
+
+test('showboxStreams enriches matching/ORG streams, protects transcodes, dedupes URLs, and sorts by quality then size', async () => {
+  const realFetch = global.fetch;
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  globalThis.SCRAPER_SETTINGS = { febboxCookie: 'ck123' };
+  const routes = [
+    { match: 'shegu.net', res: { code: 0, data: [{ id: 1660, box_type: 1, title: 'Interstellar' }] } },
+    { match: 'showbox.media/index/share_link', res: { code: 0, data: { link: 'https://www.febcloud.com/s/META1' } } },
+    {
+      match: 'file_share_list',
+      res: {
+        code: 0,
+        data: {
+          file_list: [
+            {
+              file_name: 'Interstellar.2014.1080p.WEB-DL.DDP5.1.H.264.mkv',
+              file_size: '3.6 GB',
+              fid: 'f1080small',
+              is_dir: 0
+            },
+            {
+              file_name: 'Interstellar.2014.2160p.BluRay.REMUX.HEVC.DV.HDR10+.TrueHD.7.1.Atmos.mkv',
+              file_size: 51518131241,
+              fid: 'f4k',
+              is_dir: 0
+            },
+            {
+              file_name: 'Interstellar.2014.1080p.BluRay.x264.DTS-HD.MA.5.1.mkv',
+              file_size: '12.4 GB',
+              fid: 'f1080big',
+              is_dir: 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      match: 'fid=f1080small',
+      res: {
+        html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/1080s.m3u8" data-quality="1080p"><span class="name">1080p</span><span class="size">3.6 GB</span></div>'
+      }
+    },
+    {
+      match: 'fid=f4k',
+      res: {
+        html: [
+          '<div class="file_quality" data-url="https://cdn.febcloud.com/v/720t.m3u8" data-quality="720p"><span class="name">720p</span><span class="size">1.5 GB</span></div>',
+          '<div class="file_quality" data-url="https://cdn.febcloud.com/v/4k-org.mkv" data-quality="ORG"><span class="name">ORG</span></div>',
+          '<div class="file_quality" data-url="https://cdn.febcloud.com/v/4k-org.mkv" data-quality="ORG"><span class="name">ORG</span></div>'
+        ].join('')
+      }
+    },
+    {
+      match: 'fid=f1080big',
+      res: {
+        html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/1080b.m3u8" data-quality="1080p"><span class="name">1080p</span><span class="size">12.4 GB</span></div>'
+      }
+    }
+  ];
+  global.fetch = mockFetch(routes, null);
+  try {
+    const streams = await sb.showboxStreams({ titles: ['Interstellar'], year: 2014 }, 'movie');
+    assert.equal(streams.length, 4, 'duplicate 4K URL should be removed');
+
+    // Sorted: 4K -> 1080p (12.4 GB) -> 1080p (3.6 GB) -> 720p
+    assert.deepEqual(streams.map(s => s.quality), ['4K', '1080p', '1080p', '720p']);
+    assert.equal(streams[1].size, '12.4 GB');
+    assert.equal(streams[2].size, '3.6 GB');
+
+    // 4K ORG inherits resolution + byte file_size + full codec/HDR/audio tags
+    assert.equal(streams[0].size, '48.0 GB');
+    assert.equal(streams[0].name, 'ShowBox · 48.0 GB · REMUX · HEVC · DV · HDR10+ · TrueHD 7.1 Atmos');
+    assert.equal(streams[0].title, streams[0].description);
+    assert.match(streams[0].title, /4K/);
+    assert.match(streams[0].title, /Interstellar\.2014\.2160p\.BluRay\.REMUX/);
+
+    // 720p transcode of the 4K REMUX must NOT inherit REMUX/DV/TrueHD/48 GB
+    assert.equal(streams[3].size, '1.5 GB');
+    assert.equal(streams[3].name, 'ShowBox · 1.5 GB · HLS');
+    assert.ok(!streams[3].name.includes('REMUX'));
+    assert.ok(!streams[3].name.includes('TrueHD'));
+    assert.ok(!streams[3].name.includes('48.0 GB'));
+  } finally {
+    global.fetch = realFetch;
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});

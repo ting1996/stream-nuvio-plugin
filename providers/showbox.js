@@ -721,13 +721,14 @@ function parseFileQualities(html) {
     if (!urlM || !urlM[1]) continue;
     var nameM = seg.match(/class="[^"]*\bname\b[^"]*"[^>]*>([\s\S]*?)</i);
     var speedM = seg.match(/class="[^"]*\bspeed\b[^"]*"[^>]*>[\s\S]*?<span[^>]*>([\s\S]*?)</i);
-    var sizeM = seg.match(/class="[^"]*\bsize\b[^"]*"[^>]*>([\s\S]*?)</i);
+    var sizeM = seg.match(/class="[^"]*\b(?:file_)?size\b[^"]*"[^>]*>([\s\S]*?)<\/(?:span|div|p|td|li|b|strong)>/i);
+    var rawSize = sizeM ? sizeM[1].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim() : '';
     out.push({
       url: urlM[1],
       quality: qualM ? qualM[1] : '',
       name: nameM ? nameM[1].trim() : '',
       speed: speedM ? speedM[1].trim() : '',
-      size: sizeM ? sizeM[1].trim() : ''
+      size: formatFileSize(rawSize) || rawSize
     });
   }
   return out;
@@ -876,27 +877,54 @@ async function showboxStreams(info, type, season, episode) {
   // 4) For each target file, get quality list -> stream URLs
   var maxFiles = Math.min(targetFiles.length, 3);
   var qualDiag = {};
+  var seenUrl = {};
   for (var fi2 = 0; fi2 < maxFiles; fi2++) {
     var file = targetFiles[fi2];
+    var fileName = fileDisplayName(file);
+    var rel = parseReleaseInfo(fileName);
+    var fSize = fileSizeLabel(file);
     var quals = await febVideoQualities(shareKey, file.fid, cookie, qualDiag);
     if (!Array.isArray(quals) || !quals.length) continue;
     for (var qi = 0; qi < quals.length; qi++) {
       var q = quals[qi];
-      if (!q || !q.url) continue;
+      if (!q || !q.url || seenUrl[q.url]) continue;
+      seenUrl[q.url] = true;
+      var qLabel = String((q.quality || '') + ' ' + (q.name || '')).trim();
+      var isOrg = /\borg\b|original/i.test(qLabel);
       var quality = qualityFromLabel(q.quality || q.name);
-      streams.push({
-        name: 'ShowBox · FebBox',
-        title: [isSeries ? ('Tập ' + (episode || 1)) : 'Full', quality, q.size].filter(Boolean).join(' • ') + (cand.title ? ' • ' + cand.title : ''),
+      if (!quality && isOrg && rel.resolution) quality = rel.resolution;
+      var isOriginalMatch = isOrg || !rel.resolution || (quality && quality === rel.resolution);
+      var size = formatFileSize(q.size) || (isOriginalMatch ? fSize : '');
+      var formatTag = /\.m3u8/i.test(q.url) ? 'HLS' : (rel.container || (/\.mkv/i.test(q.url) ? 'MKV' : 'MP4'));
+      var tags = isOriginalMatch
+        ? [size, rel.source, rel.videoCodec, rel.hdr, rel.audio, (!rel.source && !rel.videoCodec && !rel.audio ? formatTag : '')].filter(Boolean)
+        : [size, formatTag].filter(Boolean);
+      var fullTitle = [
+        isSeries ? ('Tập ' + (episode || 1)) : 'Full',
+        quality || 'HD'
+      ].concat(tags).concat(fileName || cand.title ? [fileName || cand.title] : []).filter(Boolean).join(' • ');
+      var streamObj = {
+        name: tags.length ? ('ShowBox · ' + tags.join(' · ')) : 'ShowBox · FebBox',
+        title: fullTitle,
+        description: fullTitle,
         url: q.url,
         quality: quality || 'HD',
         type: /\.m3u8/i.test(q.url) ? 'hls' : 'mp4',
         language: 'en',
         provider: 'ShowBox',
         headers: { 'User-Agent': FEB_UA, 'Referer': 'https://www.febcloud.com/', 'Cookie': febCookieHeader(cookie) }
-      });
+      };
+      if (size) streamObj.size = size;
+      streams.push(streamObj);
     }
   }
   if (!streams.length) return debugStream((qualDiag.error || '0 playable qualities returned') + cookieFlag);
+  streams.sort(function (a, b) {
+    var qa = qualityRank(a.quality);
+    var qb = qualityRank(b.quality);
+    if (qb !== qa) return qb - qa;
+    return parseSizeToBytes(b.size) - parseSizeToBytes(a.size);
+  });
   return streams;
 }
 
@@ -908,6 +936,140 @@ function fileDisplayName(file) {
   if (file.file_name != null) return String(file.file_name);
   if (file.name != null) return String(file.name);
   return '';
+}
+
+function fileSizeLabel(file) {
+  if (!file) return '';
+  if (file.file_size != null) return formatFileSize(file.file_size);
+  if (file.size != null) return formatFileSize(file.size);
+  return '';
+}
+
+function formatFileSize(val) {
+  if (val == null) return '';
+  var s = String(val).trim();
+  if (!s) return '';
+  var unitM = s.match(/^(\d+(?:\.\d+)?)\s*(tb|gb|mb|kb|b)$/i);
+  if (unitM) {
+    var num = parseFloat(unitM[1]);
+    var unit = unitM[2].toUpperCase();
+    if (!isFinite(num) || num <= 0) return '';
+    return unitM[1] + ' ' + unit;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    var bytes = Number(s);
+    if (!isFinite(bytes) || bytes <= 0) return '';
+    var KB = 1024;
+    var MB = KB * 1024;
+    var GB = MB * 1024;
+    var TB = GB * 1024;
+    if (bytes >= TB) {
+      var tb = bytes / TB;
+      return tb.toFixed(tb >= 10 ? 1 : 2) + ' TB';
+    }
+    if (bytes >= GB) {
+      var gb = bytes / GB;
+      return gb.toFixed(gb >= 10 ? 1 : 2) + ' GB';
+    }
+    if (bytes >= MB) {
+      return (bytes / MB).toFixed(1) + ' MB';
+    }
+    if (bytes >= KB) {
+      return Math.round(bytes / KB) + ' KB';
+    }
+    return Math.round(bytes) + ' B';
+  }
+  return '';
+}
+
+function parseSizeToBytes(val) {
+  if (val == null) return 0;
+  var s = String(val).trim();
+  if (!s) return 0;
+  var m = s.match(/^(\d+(?:\.\d+)?)\s*(tb|gb|mb|kb|b)?$/i);
+  if (!m) return 0;
+  var num = parseFloat(m[1]);
+  if (!isFinite(num) || num <= 0) return 0;
+  var unit = (m[2] || 'B').toUpperCase();
+  var mult = 1;
+  if (unit === 'KB') mult = 1024;
+  else if (unit === 'MB') mult = 1024 * 1024;
+  else if (unit === 'GB') mult = 1024 * 1024 * 1024;
+  else if (unit === 'TB') mult = 1024 * 1024 * 1024 * 1024;
+  return num * mult;
+}
+
+function parseReleaseInfo(filename) {
+  var name = String(filename || '');
+  var resolution = qualityFromLabel(name);
+
+  var source = '';
+  if (/\bremux\b/i.test(name)) source = 'REMUX';
+  else if (/\b(?:uhd[\s._-]*)?(?:blu-?ray|bdrip|brrip)\b/i.test(name)) source = 'BluRay';
+  else if (/\bweb[\s._-]*dl\b/i.test(name)) source = 'WEB-DL';
+  else if (/\bweb[\s._-]*rip\b/i.test(name)) source = 'WEBRip';
+  else if (/\bhdtv\b/i.test(name)) source = 'HDTV';
+  else if (/\bdvdrip\b/i.test(name)) source = 'DVDRip';
+
+  var videoCodec = '';
+  if (/\bav1\b/i.test(name)) videoCodec = 'AV1';
+  else if (/\b(?:hevc|h\.?265|x265)\b/i.test(name)) videoCodec = 'HEVC';
+  else if (/\b(?:avc|h\.?264|x264)\b/i.test(name)) videoCodec = 'H.264';
+  else if (/\bvp9\b/i.test(name)) videoCodec = 'VP9';
+  else if (/\bmpeg-?2\b/i.test(name)) videoCodec = 'MPEG-2';
+  else if (/\b(?:xvid|divx)\b/i.test(name)) videoCodec = 'XviD';
+
+  var hdrParts = [];
+  if (/\b(?:dovi|dolby[\s._-]*vision|dv)\b/i.test(name)) hdrParts.push('DV');
+  if (/\bhdr10(?:\+|[\s._-]*plus\b)/i.test(name)) hdrParts.push('HDR10+');
+  else if (/\bhdr10\b/i.test(name)) hdrParts.push('HDR10');
+  else if (/\bhdr\b/i.test(name)) hdrParts.push('HDR');
+  else if (/\bhlg\b/i.test(name)) hdrParts.push('HLG');
+  var hdr = hdrParts.join(' · ');
+
+  var audioCodec = '';
+  if (/\btruehd\b/i.test(name)) audioCodec = 'TrueHD';
+  else if (/\bdts[\s._-]*hd[\s._-]*ma\b/i.test(name)) audioCodec = 'DTS-HD MA';
+  else if (/\bdts[\s._-]*hd\b/i.test(name)) audioCodec = 'DTS-HD';
+  else if (/\bdts[\s._:-]*x\b/i.test(name)) audioCodec = 'DTS:X';
+  else if (/\bdts\b/i.test(name)) audioCodec = 'DTS';
+  else if (/\b(?:ddp|dd\+|e-?ac-?3)(?=[\s._-]*(?:[257]\.[01])|\b)/i.test(name)) audioCodec = 'EAC3';
+  else if (/\b(?:ac-?3|dd)(?=[\s._-]*(?:[257]\.[01])\b|\b)/i.test(name)) audioCodec = 'AC3';
+  else if (/\bflac\b/i.test(name)) audioCodec = 'FLAC';
+  else if (/\bopus\b/i.test(name)) audioCodec = 'Opus';
+  else if (/\baac\b/i.test(name)) audioCodec = 'AAC';
+  else if (/\bmp3\b/i.test(name)) audioCodec = 'MP3';
+  else if (/\b(?:l?pcm)\b/i.test(name)) audioCodec = 'PCM';
+
+  var chM = name.match(/(?:^|[\s._a-z+])(7\.1|5\.1|2\.1|2\.0)(?:[\s._-]|$)/i);
+  var channels = chM ? chM[1] : '';
+  var atmos = /\batmos\b/i.test(name) ? 'Atmos' : '';
+  var audioParts = [];
+  if (audioCodec) audioParts.push(audioCodec);
+  if (channels) audioParts.push(channels);
+  if (atmos) audioParts.push(atmos);
+  var audio = audioParts.join(' ');
+
+  var extM = name.match(/\.(mkv|mp4|avi|ts|m2ts|mov)$/i);
+  var container = extM ? (extM[1].toUpperCase() === 'M2TS' ? 'TS' : extM[1].toUpperCase()) : '';
+
+  return {
+    resolution: resolution,
+    source: source,
+    videoCodec: videoCodec,
+    hdr: hdr,
+    audio: audio,
+    container: container
+  };
+}
+
+function qualityRank(q) {
+  var s = String(q || '').toUpperCase();
+  if (s === '4K' || s.indexOf('2160') >= 0) return 4;
+  if (s.indexOf('1080') >= 0) return 3;
+  if (s.indexOf('720') >= 0) return 2;
+  if (s.indexOf('480') >= 0) return 1;
+  return 0;
 }
 
 function episodeMatches(file, epNum) {
@@ -989,6 +1151,9 @@ if (typeof module !== 'undefined' && module.exports) {
     qualityFromLabel: qualityFromLabel,
     episodeMatches: episodeMatches,
     fileDisplayName: fileDisplayName,
+    formatFileSize: formatFileSize,
+    parseSizeToBytes: parseSizeToBytes,
+    parseReleaseInfo: parseReleaseInfo,
     showboxRequest: showboxRequest,
     showboxSearch: showboxSearch,
     showboxMovieDetail: showboxMovieDetail,
