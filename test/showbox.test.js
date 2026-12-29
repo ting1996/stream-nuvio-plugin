@@ -342,9 +342,12 @@ test('debugMode returns diagnostic item for missing TMDB key, bridge HTTP 403, a
     global.fetch = mockFetch([], null);
     let out = await sb.getStreams('27205', 'movie');
     assert.equal(out.length, 1);
-    assert.equal(out[0].name, 'ShowBox · Debug');
+    assert.ok(out[0].name.startsWith('Debug: '));
+    assert.match(out[0].name, /TMDB_API_KEY missing/);
     assert.match(out[0].title, /TMDB_API_KEY missing/);
+    assert.match(out[0].description, /TMDB_API_KEY missing/);
     assert.match(out[0].title, /cookie=yes/);
+    assert.ok(!out[0].name.includes(SECRET_COOKIE));
     assert.ok(!out[0].title.includes(SECRET_COOKIE));
 
     // (a2) Default debugMode: false returns []
@@ -361,8 +364,10 @@ test('debugMode returns diagnostic item for missing TMDB key, bridge HTTP 403, a
     };
     out = await sb.showboxStreams({ titles: ['Inception'] }, 'movie');
     assert.equal(out.length, 1);
-    assert.equal(out[0].name, 'ShowBox · Debug');
+    assert.ok(out[0].name.startsWith('Debug: '));
+    assert.match(out[0].name, /bridge HTTP 403/);
     assert.match(out[0].title, /bridge HTTP 403/);
+    assert.ok(!out[0].name.includes(SECRET_COOKIE));
     assert.ok(!out[0].title.includes(SECRET_COOKIE));
 
     // (c) FebCloud file_share_list error
@@ -373,9 +378,11 @@ test('debugMode returns diagnostic item for missing TMDB key, bridge HTTP 403, a
     ], null);
     out = await sb.showboxStreams({ titles: ['Inception'] }, 'movie');
     assert.equal(out.length, 1);
-    assert.equal(out[0].name, 'ShowBox · Debug');
+    assert.ok(out[0].name.startsWith('Debug: '));
+    assert.match(out[0].name, /file_share_list/);
     assert.match(out[0].title, /file_share_list/);
     assert.match(out[0].title, /Please login/);
+    assert.ok(!out[0].name.includes(SECRET_COOKIE));
     assert.ok(!out[0].title.includes(SECRET_COOKIE));
   } finally {
     global.fetch = realFetch;

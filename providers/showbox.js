@@ -476,9 +476,11 @@ function tmdbApiKey() {
 
 function debugStream(reason) {
   if (!debugEnabled()) return [];
+  var text = String(reason || 'Unknown failure');
   return [{
-    name: 'ShowBox · Debug',
-    title: String(reason || 'Unknown failure'),
+    name: 'Debug: ' + text,
+    title: text,
+    description: text,
     url: 'https://debug.invalid/showbox',
     quality: 'DEBUG',
     type: 'mp4',
