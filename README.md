@@ -75,6 +75,20 @@ Then in Nuvio → Settings → Plugins → ShowBox / FebBox → Settings set
 The plugin tries the relay before the default bridge and falls back automatically if the
 relay is unreachable. Put the relay behind nginx/TLS (or a tunnel) if you expose it publicly.
 
+**Deploy on Render (free tier available):** the repo includes a `render.yaml` blueprint —
+Render Dashboard → *New → Blueprint* → connect this repo. The script reads the `PORT`
+env var Render injects (`npm start` is wired up). Note the free plan spins down after
+~15 min idle, so the first request after idle pays a ~30–60 s cold start; use a paid
+instance or an external keep-alive ping if that matters. Any host that can run a
+persistent Node process works (Railway, Fly.io, a $3 VPS, a Raspberry Pi, …).
+
+**Why not Cloudflare Workers?** Workers are event-driven (no listening sockets), so the
+script can't run as-is — and a Worker rewrite can't do the origin-direct trick either:
+Workers **forbid overriding the `Host` header** (Cloudflare enforces Host = URL host for
+security), and `resolveOverride` only works inside your own zone. Without a correct Host
+the origin returns 403, and fetching `www.showbox.media` from a Worker just re-encounters
+the challenge. (Cloudflare *Containers* could run it, but that's a paid niche path.)
+
 Other notes:
 
 - If a `shareKey` is returned but no streams appear, check your `febboxCookie` or content availability.

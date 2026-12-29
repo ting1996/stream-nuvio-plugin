@@ -8,6 +8,7 @@
     "node": ">=18"
   },
   "scripts": {
+    "start": "node relay/server.cjs",
     "test": "node --test test/showbox.test.js test/showbox-crypto.test.js"
   }
 }
