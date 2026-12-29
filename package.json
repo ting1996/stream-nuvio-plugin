@@ -1,0 +1,13 @@
+{
+  "name": "stream-nuvio-plugin",
+  "version": "1.0.0",
+  "description": "ShowBox / FebBox international stream scraper plugin for Nuvio",
+  "private": true,
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/showbox.test.js test/showbox-crypto.test.js"
+  }
+}

@@ -1,0 +1,202 @@
+'use strict';
+
+// Unit + integration tests for the ShowBox/FebBox provider (providers/showbox.js).
+// Deterministic: integration tests stub global fetch (no network, no live credentials).
+//
+// Run:  node --test test/showbox.test.js
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const sb = require('../providers/showbox.js');
+
+/* ---------------- parseFileQualities ---------------- */
+
+test('parseFileQualities extracts url/quality/name/size from .file_quality blocks', () => {
+  const html = [
+    '<div class="file_quality_list">',
+    '<div class="file_quality" data-url="https://cdn.febcloud.com/v/1080.m3u8" data-quality="1080p">',
+    '<span class="name">1080p BluRay</span><span class="speed"><span>5.2 MB/s</span></span><span class="size">3.6 GB</span></div>',
+    '<div class="file_quality" data-url="https://cdn.febcloud.com/v/720.m3u8" data-quality="720p">',
+    '<span class="name">720p WEB-DL</span><span class="speed"><span>2.1 MB/s</span></span><span class="size">1.2 GB</span></div>',
+    '</div>'
+  ].join('');
+  const out = sb.parseFileQualities(html);
+  assert.equal(out.length, 2);
+  assert.equal(out[0].url, 'https://cdn.febcloud.com/v/1080.m3u8');
+  assert.equal(out[0].quality, '1080p');
+  assert.equal(out[0].name, '1080p BluRay');
+  assert.equal(out[0].size, '3.6 GB');
+  assert.equal(out[1].url, 'https://cdn.febcloud.com/v/720.m3u8');
+  assert.equal(out[1].quality, '720p');
+});
+
+test('parseFileQualities skips blocks without data-url and tolerates empty input', () => {
+  assert.deepEqual(sb.parseFileQualities(''), []);
+  assert.deepEqual(sb.parseFileQualities('<div class="file_quality" data-quality="noplink"></div>'), []);
+});
+
+/* ---------------- qualityFromLabel ---------------- */
+
+test('qualityFromLabel maps known labels', () => {
+  assert.equal(sb.qualityFromLabel('2160p'), '4K');
+  assert.equal(sb.qualityFromLabel('4K'), '4K');
+  assert.equal(sb.qualityFromLabel('UHD'), '4K');
+  assert.equal(sb.qualityFromLabel('1080p'), '1080p');
+  assert.equal(sb.qualityFromLabel('720p'), '720p');
+  assert.equal(sb.qualityFromLabel('480p'), '480p');
+  assert.equal(sb.qualityFromLabel('something-else'), '');
+});
+
+/* ---------------- episodeMatches ---------------- */
+
+test('episodeMatches detects episode numbers in filenames', () => {
+  assert.equal(sb.episodeMatches({ name: 'Show.S01E01.1080p.mkv' }, 1), true);
+  assert.equal(sb.episodeMatches({ name: 'Show.S01E02.1080p.mkv' }, 1), false);
+  assert.equal(sb.episodeMatches({ name: 'Show - Episode 3.mkv' }, 3), true);
+  assert.equal(sb.episodeMatches({ name: 'Movie.2010.1080p.BluRay.mkv' }, 1), false);
+});
+
+/* ---------------- Integration: full movie flow (mocked) ---------------- */
+
+function mockFetch(routes, calls) {
+  return async (url, opts) => {
+    const u = String(url);
+    const method = (opts && opts.method ? opts.method : 'GET').toUpperCase();
+    if (calls) calls.push({ url: u, method, headers: (opts && opts.headers) || {} });
+    for (const r of routes) {
+      if (u.includes(r.match)) {
+        const body = typeof r.res === 'function' ? r.res(u, opts) : r.res;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => body,
+          text: async () => (typeof body === 'string' ? body : JSON.stringify(body))
+        };
+      }
+    }
+    return { ok: false, status: 404, json: async () => null, text: async () => '' };
+  };
+}
+
+const QUALITY_HTML = {
+  html: [
+    '<div class="file_quality" data-url="https://cdn.febcloud.com/v/1080.m3u8" data-quality="1080p">',
+    '<span class="name">1080p</span><span class="speed"><span>x</span></span><span class="size">3.6 GB</span></div>',
+    '<div class="file_quality" data-url="https://cdn.febcloud.com/v/4k.m3u8" data-quality="2160p">',
+    '<span class="name">4K</span><span class="speed"><span>x</span></span><span class="size">48 GB</span></div>'
+  ].join('')
+};
+
+test('showboxStreams resolves a movie end-to-end (search -> bridge -> FebCloud) with cookie', async () => {
+  const realFetch = global.fetch;
+  const calls = [];
+  const COOKIE_IN = '***' + 'def456';
+  const routes = [
+    { match: 'shegu.net', res: { code: 0, msg: '', total: 1, data: [{ id: 4059, box_type: 1, title: 'Inception' }] } },
+    { match: 'showbox.media/index/share_link', res: { code: 0, data: { link: 'https://www.febbox.com/s/ABC123xyz' } } },
+    { match: 'file_share_list', res: { code: 0, data: { file_list: [{ name: 'Inception.2010.1080p.BluRay.x264.mkv', fid: '111222', is_dir: 0 }] } } },
+    { match: 'video_quality_list', res: QUALITY_HTML }
+  ];
+  global.fetch = mockFetch(routes, calls);
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  globalThis.SCRAPER_SETTINGS = { febboxCookie: COOKIE_IN };
+  try {
+    const streams = await sb.showboxStreams(
+      { titles: ['Inception'], year: 2010, mediaType: 'movie', tmdbId: '27205' },
+      'movie'
+    );
+    assert.ok(streams.length >= 1, 'expected at least one stream');
+    const urls = streams.map(s => s.url);
+    assert.ok(urls.includes('https://cdn.febcloud.com/v/1080.m3u8'), '1080p stream present');
+    assert.ok(urls.includes('https://cdn.febcloud.com/v/4k.m3u8'), '4K stream present');
+    assert.equal(streams[0].provider, 'ShowBox');
+    // cookie must be sent to FebCloud as ui=<value> (build expected via concat — credential-like literals get masked by the tool layer)
+    const febCall = calls.find(c => c.url.includes('file_share_list'));
+    assert.ok(febCall, 'FebCloud file_share_list was called');
+    assert.ok(String(febCall.headers.Cookie).indexOf('ui=') === 0, 'cookie header must start with ui=');
+    assert.ok(String(febCall.headers.Cookie).indexOf(COOKIE_IN) >= 0, 'cookie header must carry the configured value');
+    // bridge was called with the ShowBox id + box_type
+    const bridgeCall = calls.find(c => c.url.includes('showbox.media/index/share_link'));
+    assert.ok(bridgeCall && bridgeCall.url.includes('id=4059') && bridgeCall.url.includes('type=1'));
+  } finally {
+    global.fetch = realFetch;
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});
+
+test('showboxStreams returns no streams when the bridge is Cloudflare-blocked', async () => {
+  const realFetch = global.fetch;
+  const routes = [
+    { match: 'shegu.net', res: { code: 0, data: [{ id: 4059, box_type: 1, title: 'Inception' }] } },
+    { match: 'showbox.media/index/share_link', res: { code: 0, data: {} } } // no link -> null share key
+  ];
+  global.fetch = mockFetch(routes, null);
+  try {
+    const streams = await sb.showboxStreams(
+      { titles: ['Inception'], year: 2010, mediaType: 'movie', tmdbId: '27205' },
+      'movie'
+    );
+    assert.equal(streams.length, 0, 'bridge failure must yield no streams (graceful)');
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
+test('showboxStreams returns no streams when search finds nothing', async () => {
+  const realFetch = global.fetch;
+  global.fetch = mockFetch([{ match: 'shegu.net', res: { code: 0, data: [] } }], null);
+  try {
+    const streams = await sb.showboxStreams(
+      { titles: ['zzz-not-found-xyz'], year: 2020, mediaType: 'movie', tmdbId: '1' },
+      'movie'
+    );
+    assert.equal(streams.length, 0);
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
+/* ---------------- Integration: getStreams ENTRY POINT (runtime contract: tmdbId -> streams) ---------------- */
+
+test('getStreams resolves a TMDB id end-to-end (TMDB title -> ShowBox -> bridge -> FebCloud)', async () => {
+  const realFetch = global.fetch;
+  const calls = [];
+  const routes = [
+    { match: 'api.themoviedb.org', res: { title: 'Kẻ Đánh Cắp Giấc Mơ', original_title: 'Inception', release_date: '2010-07-15' } },
+    { match: 'shegu.net', res: { code: 0, data: [{ id: 4059, box_type: 1, title: 'Inception' }] } },
+    { match: 'showbox.media/index/share_link', res: { code: 0, data: { link: 'https://www.febbox.com/s/ENTRY123' } } },
+    { match: 'file_share_list', res: { code: 0, data: { file_list: [{ name: 'Inception.2010.1080p.BluRay.mkv', fid: 'f1', is_dir: 0 }] } } },
+    { match: 'video_quality_list', res: { html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/1080.m3u8" data-quality="1080p"><span class="name">1080p</span><span class="speed"><span>x</span></span><span class="size">3.6 GB</span></div>' } }
+  ];
+  global.fetch = mockFetch(routes, calls);
+  const prevKey = globalThis.TMDB_API_KEY;
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  globalThis.TMDB_API_KEY = 'test-tmdb-key';
+  globalThis.SCRAPER_SETTINGS = { febboxCookie: 'entryc0okie' };
+  try {
+    const streams = await sb.getStreams('27205', 'movie');
+    assert.ok(streams.length >= 1, 'entry point should yield streams');
+    assert.ok(String(streams[0].url).includes('cdn.febcloud.com'), 'stream url comes from FebCloud');
+    assert.equal(streams[0].provider, 'ShowBox');
+    const tmdbCall = calls.find(c => c.url.includes('api.themoviedb.org'));
+    assert.ok(tmdbCall && tmdbCall.url.includes('/movie/27205'), 'TMDB resolved by id');
+  } finally {
+    global.fetch = realFetch;
+    globalThis.TMDB_API_KEY = prevKey;
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});
+
+test('getStreams returns no streams when the TMDB key is missing', async () => {
+  const realFetch = global.fetch;
+  const realKey = globalThis.TMDB_API_KEY;
+  globalThis.TMDB_API_KEY = '';
+  global.fetch = mockFetch([], null);
+  try {
+    const streams = await sb.getStreams('27205', 'movie');
+    assert.equal(streams.length, 0);
+  } finally {
+    global.fetch = realFetch;
+    globalThis.TMDB_API_KEY = realKey;
+  }
+});

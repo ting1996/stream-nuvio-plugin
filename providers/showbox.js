@@ -1,0 +1,729 @@
+/**
+ * ShowBox / FebBox scraper provider for Nuvio (QuickJS).
+ * Reverse-engineered from the ShowBox app (com.tdo.showbox) + existing integrations.
+ *
+ * Flow: TMDB id -> title (TMDB) -> ShowBox search (3DES+MD5 signed API) -> bridge
+ *       (showbox.media share_link) -> FebBox share key -> FebCloud file list ->
+ *       video_quality_list -> per-quality stream URLs (needs FebBox `ui` cookie).
+ *
+ * QuickJS constraints: no Buffer (use atob/manual base64), no setTimeout, single file
+ * (crypto inlined), ~60s budget. Cookie via globalThis.SCRAPER_SETTINGS.febboxCookie.
+ */
+
+/* ============================ base64 (encode + decode) ============================ */
+
+var B64CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+// Encode a byte array (values 0-255) to a base64 string. Manual — avoids btoa/Latin1 issues.
+function b64EncodeBytes(bytes) {
+  var out = '';
+  var i = 0;
+  var n = bytes.length;
+  for (; i + 2 < n; i += 3) {
+    var num = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += B64CHARS[(num >> 18) & 63] + B64CHARS[(num >> 12) & 63] + B64CHARS[(num >> 6) & 63] + B64CHARS[num & 63];
+  }
+  var rem = n - i;
+  if (rem === 1) {
+    var b0 = bytes[i];
+    out += B64CHARS[(b0 >> 2) & 63] + B64CHARS[(b0 << 4) & 63] + '==';
+  } else if (rem === 2) {
+    var b0 = bytes[i], b1 = bytes[i + 1];
+    out += B64CHARS[(b0 >> 2) & 63] + B64CHARS[((b0 << 4) | (b1 >> 4)) & 63] + B64CHARS[(b1 << 2) & 63] + '=';
+  }
+  return out;
+}
+
+// Decode a base64 string to a byte array. Uses atob when available, else manual.
+function b64DecodeBytes(b64) {
+  var bin;
+  try { bin = atob(b64); } catch (e) { bin = null; }
+  if (bin != null) {
+    var bytes = new Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i) & 0xff;
+    return bytes;
+  }
+  // manual decode fallback
+  var clean = String(b64).replace(/[^A-Za-z0-9+/]/g, '');
+  var out = [];
+  var acc = 0, accLen = 0;
+  for (var j = 0; j < clean.length; j++) {
+    var idx = B64CHARS.indexOf(clean[j]);
+    if (idx < 0) continue;
+    acc = (acc << 6) | idx;
+    accLen += 6;
+    if (accLen >= 8) {
+      accLen -= 8;
+      out.push((acc >> accLen) & 0xff);
+    }
+  }
+  return out;
+}
+
+// UTF-8 encode a string to a byte array.
+function utf8Encode(str) {
+  var bytes = [];
+  var s = String(str);
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i);
+    if (c < 0x80) {
+      bytes.push(c);
+    } else if (c < 0x800) {
+      bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+    } else if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) {
+      var c2 = s.charCodeAt(i + 1);
+      var cp = 0x10000 + ((c & 0x3ff) << 10) + (c2 & 0x3ff);
+      bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      i++;
+    } else {
+      bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+  }
+  return bytes;
+}
+
+/* ================================ MD5 (hex out) ================================ */
+
+function md5Bytes(bytes) {
+  var n = bytes.length;
+  // Padding: append 0x80, then zeros so length ≡ 56 mod 64, then 8-byte little-endian bit length.
+  var padLen = ((56 - ((n + 1) % 64)) + 64) % 64; // number of zero bytes
+  var total = n + 1 + padLen + 8;
+  var msg = new Array(total);
+  var i;
+  for (i = 0; i < n; i++) msg[i] = bytes[i];
+  msg[n] = 0x80;
+  for (i = n + 1; i < n + 1 + padLen; i++) msg[i] = 0;
+  var bitLenLo = (n << 3) >>> 0;
+  var bitLenHi = Math.floor(n / 536870912) >>> 0;
+  var lo = total - 8;
+  msg[lo]     = bitLenLo & 0xff;
+  msg[lo + 1] = (bitLenLo >>> 8) & 0xff;
+  msg[lo + 2] = (bitLenLo >>> 16) & 0xff;
+  msg[lo + 3] = (bitLenLo >>> 24) & 0xff;
+  msg[lo + 4] = bitLenHi & 0xff;
+  msg[lo + 5] = (bitLenHi >>> 8) & 0xff;
+  msg[lo + 6] = (bitLenHi >>> 16) & 0xff;
+  msg[lo + 7] = (bitLenHi >>> 24) & 0xff;
+
+  var A0 = 0x67452301, B0 = 0xefcdab89, C0 = 0x98badcfe, D0 = 0x10325476;
+  var S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+           5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+           4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+           6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+  var K = new Array(64);
+  for (i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
+
+  var A = A0, B = B0, C = C0, D = D0;
+  var M = new Array(16);
+  for (var chunk = 0; chunk < total; chunk += 64) {
+    for (i = 0; i < 16; i++) {
+      var o = chunk + i * 4;
+      M[i] = ((msg[o]) | (msg[o + 1] << 8) | (msg[o + 2] << 16) | (msg[o + 3] << 24)) >>> 0;
+    }
+    var AA = A, BB = B, CC = C, DD = D;
+    for (i = 0; i < 64; i++) {
+      var F, g;
+      if (i < 16)      { F = (BB & CC) | (~BB & DD); g = i; }
+      else if (i < 32) { F = (DD & BB) | (~DD & CC); g = (5 * i + 1) % 16; }
+      else if (i < 48) { F = BB ^ CC ^ DD;           g = (3 * i + 5) % 16; }
+      else             { F = CC ^ (BB | ~DD);         g = (7 * i) % 16; }
+      var temp = (AA + F + K[i] + M[g]) >>> 0;
+      var rot = ((temp << S[i]) | (temp >>> (32 - S[i]))) >>> 0;
+      // rotate registers: A=D, D=C, C=B, B=B+rot
+      AA = DD;
+      DD = CC;
+      CC = BB;
+      BB = (BB + rot) >>> 0;
+    }
+    A = (A + AA) >>> 0;
+    B = (B + BB) >>> 0;
+    C = (C + CC) >>> 0;
+    D = (D + DD) >>> 0;
+  }
+  var outBytes = [];
+  var finals = [A, B, C, D];
+  for (i = 0; i < 4; i++) {
+    var val = finals[i];
+    outBytes.push(val & 0xff, (val >>> 8) & 0xff, (val >>> 16) & 0xff, (val >>> 24) & 0xff);
+  }
+  return outBytes;
+}
+
+function md5Hex(str) {
+  var bytes = md5Bytes(utf8Encode(str));
+  var hex = '';
+  for (var i = 0; i < bytes.length; i++) {
+    var h = bytes[i].toString(16);
+    if (h.length < 2) h = '0' + h;
+    hex += h;
+  }
+  return hex;
+}
+
+/* ================================== DES ==================================
+ * Tables from Google E2E des.js (FIPS 46-2/46-3 standard, Apache-2.0).
+ * Logic: clean bit-array implementation (no 64-bit ints, no Buffer) — QuickJS-safe.
+ */
+
+var DES_IP = [58,50,42,34,26,18,10,2, 60,52,44,36,28,20,12,4, 62,54,46,38,30,22,14,6,
+              64,56,48,40,32,24,16,8, 57,49,41,33,25,17,9,1, 59,51,43,35,27,19,11,3,
+              61,53,45,37,29,21,13,5, 63,55,47,39,31,23,15,7];
+var DES_FP = [40,8,48,16,56,24,64,32, 39,7,47,15,55,23,63,31, 38,6,46,14,54,22,62,30,
+              37,5,45,13,53,21,61,29, 36,4,44,12,52,20,60,28, 35,3,43,11,51,19,59,27,
+              34,2,42,10,50,18,58,26, 33,1,41,9,49,17,57,25];
+var DES_E = [32,1,2,3,4,5, 4,5,6,7,8,9, 8,9,10,11,12,13, 12,13,14,15,16,17,
+             16,17,18,19,20,21, 20,21,22,23,24,25, 24,25,26,27,28,29,
+             28,29,30,31,32,1];
+var DES_P = [16,7,20,21, 29,12,28,17, 1,15,23,26, 5,18,31,10,
+             2,8,24,14, 32,27,3,9, 19,13,30,6, 22,11,4,25];
+var DES_S = [
+  [[14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7],
+   [0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8],
+   [4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0],
+   [15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13]],
+  [[15,1,8,14,6,11,3,4,9,7,2,13,12,0,5,10],
+   [3,13,4,7,15,2,8,14,12,0,1,10,6,9,11,5],
+   [0,14,7,11,10,4,13,1,5,8,12,6,9,3,2,15],
+   [13,8,10,1,3,15,4,2,11,6,7,12,0,5,14,9]],
+  [[10,0,9,14,6,3,15,5,1,13,12,7,11,4,2,8],
+   [13,7,0,9,3,4,6,10,2,8,5,14,12,11,15,1],
+   [13,6,4,9,8,15,3,0,11,1,2,12,5,10,14,7],
+   [1,10,13,0,6,9,8,7,4,15,14,3,11,5,2,12]],
+  [[7,13,14,3,0,6,9,10,1,2,8,5,11,12,4,15],
+   [13,8,11,5,6,15,0,3,4,7,2,12,1,10,14,9],
+   [10,6,9,0,12,11,7,13,15,1,3,14,5,2,8,4],
+   [3,15,0,6,10,1,13,8,9,4,5,11,12,7,2,14]],
+  [[2,12,4,1,7,10,11,6,8,5,3,15,13,0,14,9],
+   [14,11,2,12,4,7,13,1,5,0,15,10,3,9,8,6],
+   [4,2,1,11,10,13,7,8,15,9,12,5,6,3,0,14],
+   [11,8,12,7,1,14,2,13,6,15,0,9,10,4,5,3]],
+  [[12,1,10,15,9,2,6,8,0,13,3,4,14,7,5,11],
+   [10,15,4,2,7,12,9,5,6,1,13,14,0,11,3,8],
+   [9,14,15,5,2,8,12,3,7,0,4,10,1,13,11,6],
+   [4,3,2,12,9,5,15,10,11,14,1,7,6,0,8,13]],
+  [[4,11,2,14,15,0,8,13,3,12,9,7,5,10,6,1],
+   [13,0,11,7,4,9,1,10,14,3,5,12,2,15,8,6],
+   [1,4,11,13,12,3,7,14,10,15,6,8,0,5,9,2],
+   [6,11,13,8,1,4,10,7,9,5,0,15,14,2,3,12]],
+  [[13,2,8,4,6,15,11,1,10,9,3,14,5,0,12,7],
+   [1,15,13,8,10,3,7,4,12,5,6,11,0,14,9,2],
+   [7,11,4,1,9,12,14,2,0,6,10,13,15,3,5,8],
+   [2,1,14,7,4,10,8,13,15,12,9,0,3,5,6,11]]
+];
+var DES_PC1 = [57,49,41,33,25,17,9, 1,58,50,42,34,26,18, 10,2,59,51,43,35,27,
+               19,11,3,60,52,44,36, 63,55,47,39,31,23,15, 7,62,54,46,38,30,22,
+               14,6,61,53,45,37,29, 21,13,5,28,20,12,4];
+var DES_PC2 = [14,17,11,24,1,5, 3,28,15,6,21,10, 23,19,12,4,26,8,
+               16,7,27,20,13,2, 41,52,31,37,47,55, 30,40,51,45,33,48,
+               44,49,39,56,34,53, 46,42,50,36,29,32];
+var DES_SHIFTS = [1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1];
+
+function desPermute(bits, table) {
+  var out = new Array(table.length);
+  for (var i = 0; i < table.length; i++) out[i] = bits[table[i] - 1];
+  return out;
+}
+function bytesToBits(bytes) {
+  var bits = [];
+  for (var i = 0; i < bytes.length; i++)
+    for (var b = 7; b >= 0; b--) bits.push((bytes[i] >> b) & 1);
+  return bits;
+}
+function bitsToBytes(bits) {
+  var bytes = new Array(bits.length >> 3);
+  for (var i = 0; i < bytes.length; i++) {
+    var byte = 0;
+    for (var b = 0; b < 8; b++) byte = (byte << 1) | bits[i * 8 + b];
+    bytes[i] = byte;
+  }
+  return bytes;
+}
+
+// Key schedule: 8-byte key -> 16 subkeys (each 6 bytes / 48 bits).
+function desKeySchedule(keyBytes) {
+  var keyBits = bytesToBits(keyBytes);            // 64 bits
+  var pc1 = desPermute(keyBits, DES_PC1);          // 56 bits
+  var C = pc1.slice(0, 28), D = pc1.slice(28, 56);
+  var subkeys = [];
+  for (var round = 0; round < 16; round++) {
+    var shift = DES_SHIFTS[round];
+    C = C.slice(shift).concat(C.slice(0, shift));
+    D = D.slice(shift).concat(D.slice(0, shift));
+    var CD = C.concat(D);
+    subkeys.push(bitsToBytes(desPermute(CD, DES_PC2))); // 48 bits -> 6 bytes
+  }
+  return subkeys;
+}
+
+// Feistel f(R:32 bits, subkey:6 bytes) -> 32 bits.
+function desFeistel(R, subkeyBytes) {
+  var subkeyBits = bytesToBits(subkeyBytes);       // 48 bits
+  var expanded = desPermute(R, DES_E);             // 32 -> 48 bits
+  var xored = new Array(48);
+  for (var i = 0; i < 48; i++) xored[i] = expanded[i] ^ subkeyBits[i];
+  var sOut = new Array(32);
+  for (var sb = 0; sb < 8; sb++) {
+    var six = xored.slice(sb * 6, sb * 6 + 6);
+    var row = (six[0] << 1) | six[5];
+    var col = (six[1] << 3) | (six[2] << 2) | (six[3] << 1) | six[4];
+    var val = DES_S[sb][row][col];
+    sOut[sb * 4 + 0] = (val >> 3) & 1;
+    sOut[sb * 4 + 1] = (val >> 2) & 1;
+    sOut[sb * 4 + 2] = (val >> 1) & 1;
+    sOut[sb * 4 + 3] = val & 1;
+  }
+  return desPermute(sOut, DES_P);
+}
+
+// DES block encrypt/decrypt on an 8-byte array.
+function desBlock(blockBytes, subkeys, decrypt) {
+  var bits = desPermute(bytesToBits(blockBytes), DES_IP);
+  var L = bits.slice(0, 32), R = bits.slice(32, 64);
+  for (var round = 0; round < 16; round++) {
+    var key = decrypt ? subkeys[15 - round] : subkeys[round];
+    var f = desFeistel(R, key);
+    var newR = new Array(32);
+    for (var i = 0; i < 32; i++) newR[i] = L[i] ^ f[i];
+    L = R;
+    R = newR;
+  }
+  var combined = R.concat(L);                       // swap after 16 rounds
+  return bitsToBytes(desPermute(combined, DES_FP));
+}
+
+/* ===================== 3DES (EDE3, CBC, PKCS7, base64) ===================== */
+
+// 3DES EDE3 with three 8-byte keys: encrypt = E_k1(D_k2(E_k3(x))).
+function tripleDesEncryptBlock(b, k1, k2, k3) {
+  var s = desBlock(b, k1, false);
+  s = desBlock(s, k2, true);
+  s = desBlock(s, k3, false);
+  return s;
+}
+function tripleDesDecryptBlock(b, k1, k2, k3) {
+  var s = desBlock(b, k3, true);
+  s = desBlock(s, k2, false);
+  s = desBlock(s, k1, true);
+  return s;
+}
+
+// 3DES-CBC encrypt + PKCS7 pad. keyBytes=24, ivBytes=8. Returns ciphertext byte array.
+function des3CbcEncryptPkcs7(plainBytes, keyBytes, ivBytes) {
+  var padLen = 8 - (plainBytes.length % 8);
+  var data = plainBytes.slice();
+  for (var i = 0; i < padLen; i++) data.push(padLen);
+  var k1 = keyBytes.slice(0, 8), k2 = keyBytes.slice(8, 16), k3 = keyBytes.slice(16, 24);
+  var sk1 = desKeySchedule(k1), sk2 = desKeySchedule(k2), sk3 = desKeySchedule(k3);
+  var prev = ivBytes.slice();
+  var out = [];
+  for (var off = 0; off < data.length; off += 8) {
+    var block = data.slice(off, off + 8);
+    var xored = new Array(8);
+    for (i = 0; i < 8; i++) xored[i] = block[i] ^ prev[i];
+    // E_k1 then D_k2 then E_k3 == desBlock with composed schedule is not direct; do stepwise:
+    var e1 = desBlock(xored, sk1, false);
+    var d2 = desBlock(e1, sk2, true);
+    var e3 = desBlock(d2, sk3, false);
+    out = out.concat(e3);
+    prev = e3;
+  }
+  return out;
+}
+
+// ShowBox-style: plaintext string -> base64(ciphertext). Mirrors CryptoJS.TripleDES.encrypt(...).toString()
+function showboxTripleDesEncryptBase64(plaintext, keyStr, ivStr) {
+  var cipherBytes = des3CbcEncryptPkcs7(utf8Encode(plaintext), utf8Encode(keyStr), utf8Encode(ivStr));
+  return b64EncodeBytes(cipherBytes);
+}
+
+/* ============================== ShowBox API ============================== */
+
+var SB_BASE = 'https://mbpapi.shegu.net/api/api_client/index/';
+var SB_APP_KEY = 'moviebox';
+var SB_KEY = '123d6cedf626dy54233aa1w6';
+var SB_IV = 'wEiphTn!';
+var SB_DEFAULTS = {
+  CHILD_MODE: '0', APP_VERSION: '11.5', LANG: 'en', PLATFORM: 'android',
+  CHANNEL: 'Website', APPID: '27', VERSION: '129', MEDIUM: 'Website'
+};
+
+function sbRandToken(len) {
+  var chars = '0123456789abcdef';
+  var s = '';
+  for (var i = 0; i < len; i++) s += chars[Math.floor(Math.random() * 16)];
+  return s;
+}
+
+function sbForm(obj) {
+  var parts = [];
+  for (var k in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, k)) {
+      parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(obj[k]));
+    }
+  }
+  return parts.join('&');
+}
+
+async function showboxRequest(module, params) {
+  params = params || {};
+  var requestData = {};
+  for (var d in SB_DEFAULTS) requestData[d] = SB_DEFAULTS[d];
+  requestData.expired_date = Math.floor(Date.now() / 1000 + 60 * 60 * 12);
+  requestData.module = module;
+  for (var p in params) requestData[p] = params[p];
+
+  var encryptedData = showboxTripleDesEncryptBase64(JSON.stringify(requestData), SB_KEY, SB_IV);
+  var appKeyHash = md5Hex(SB_APP_KEY);
+  var verify = md5Hex(appKeyHash + SB_KEY + encryptedData);
+  var body = JSON.stringify({ app_key: appKeyHash, verify: verify, encrypt_data: encryptedData });
+  var bodyB64 = b64EncodeBytes(utf8Encode(body));
+  var form = sbForm({
+    data: bodyB64,
+    appid: SB_DEFAULTS.APPID,
+    platform: SB_DEFAULTS.PLATFORM,
+    version: SB_DEFAULTS.VERSION,
+    medium: SB_DEFAULTS.MEDIUM
+  }) + '&token' + sbRandToken(32);
+
+  var res = await fetch(SB_BASE, {
+    method: 'POST',
+    headers: {
+      'Platform': SB_DEFAULTS.PLATFORM,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': 'okhttp/3.2.0'
+    },
+    body: form
+  });
+  if (!res.ok) return null;
+  try { return await res.json(); } catch (e) { return null; }
+}
+
+async function showboxSearch(keyword, type, page, pagelimit) {
+  var r = await showboxRequest('Search5', { page: page || 1, type: type || 'all', keyword: keyword, pagelimit: pagelimit || 20 });
+  return (r && r.data) || null;
+}
+
+async function showboxMovieDetail(mid) {
+  var r = await showboxRequest('Movie_detail', { mid: mid });
+  return (r && r.data) || null;
+}
+
+async function showboxShowDetail(tid) {
+  var r = await showboxRequest('TV_detail_v2', { tid: tid });
+  return (r && r.data) || null;
+}
+
+/* ============================ Bridge + FebCloud ============================ */
+
+var FEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function febCookie() {
+  try {
+    var st = globalThis.SCRAPER_SETTINGS || {};
+    if (st.febboxCookie) return String(st.febboxCookie).trim();
+  } catch (e) { /* ignore */ }
+  return '';
+}
+
+// Build the Cookie header value for FebCloud from a raw ui-cookie value.
+// Accepts the cookie with or without a leading "ui=" (user may paste either form).
+function febCookieHeader(cookie) {
+  if (!cookie) return '';
+  var c = String(cookie).trim();
+  if (!c) return '';
+  return c.indexOf('ui=') === 0 ? c : 'ui=' + c;
+}
+
+// Bridge: ShowBox id -> FebBox share key. showbox.media is Cloudflare-challenged; may fail on-plain HTTP.
+async function showboxShareKey(id, boxType) {
+  try {
+    var res = await fetch('https://www.showbox.media/index/share_link?id=' + encodeURIComponent(id) + '&type=' + encodeURIComponent(boxType), {
+      headers: { 'User-Agent': FEB_UA, 'Accept': 'application/json', 'Referer': 'https://www.showbox.media/' }
+    });
+    if (!res.ok) return null;
+    var data = await res.json();
+    var link = data && data.data && data.data.link;
+    if (!link) return null;
+    var parts = String(link).split('/');
+    return parts[parts.length - 1] || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function febFileList(shareKey, parentId, cookie) {
+  var url = 'https://www.febcloud.com/file/file_share_list?share_key=' + encodeURIComponent(shareKey) +
+            '&pwd=&parent_id=' + encodeURIComponent(parentId || 0) + '&is_html=0';
+  try {
+    var res = await fetch(url, {
+      headers: {
+        'User-Agent': FEB_UA,
+        'x-requested-with': 'XMLHttpRequest',
+        'Accept': 'application/json, text/javascript, */*; q=0.01',
+        'Referer': 'https://www.febcloud.com/share/' + encodeURIComponent(shareKey),
+        'Cookie': febCookieHeader(cookie)
+      }
+    });
+    if (!res.ok) return null;
+    var data = await res.json();
+    return (data && data.data && data.data.file_list) || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// video_quality_list returns JSON { html: "..." }; parse the .file_quality blocks inside.
+async function febVideoQualities(shareKey, fid, cookie) {
+  var url = 'https://www.febcloud.com/console/video_quality_list?fid=' + encodeURIComponent(fid);
+  try {
+    var res = await fetch(url, {
+      headers: {
+        'User-Agent': FEB_UA,
+        'x-requested-with': 'XMLHttpRequest',
+        'Accept': 'application/json, text/javascript, */*; q=0.01',
+        'Referer': 'https://www.febcloud.com/share/' + encodeURIComponent(shareKey),
+        'Cookie': febCookieHeader(cookie)
+      }
+    });
+    if (!res.ok) return null;
+    var data = await res.json();
+    var html = (data && data.html) || '';
+    return parseFileQualities(html);
+  } catch (e) {
+    return null;
+  }
+}
+
+// Minimal HTML parse for .file_quality elements (no DOM in QuickJS).
+// Mirrors reference _extractFileQualities: data-url, data-quality attrs + .name / .speed span / .size text.
+function parseFileQualities(html) {
+  var out = [];
+  var str = String(html || '');
+  // Split on each element carrying the file_quality class; parse attributes + child text per segment.
+  var elemRe = /class="[^"]*\bfile_quality\b[^"]*"/gi;
+  var positions = [];
+  var m;
+  while ((m = elemRe.exec(str)) !== null) positions.push(m.index);
+  for (var i = 0; i < positions.length; i++) {
+    var start = positions[i];
+    // segment runs to the next file_quality element (or a bounded window)
+    var end = (i + 1 < positions.length) ? positions[i + 1] : Math.min(str.length, start + 4000);
+    var seg = str.slice(start, end);
+    var urlM = seg.match(/data-url="([^"]+)"/i);
+    var qualM = seg.match(/data-quality="([^"]*)"/i);
+    if (!urlM || !urlM[1]) continue;
+    var nameM = seg.match(/class="[^"]*\bname\b[^"]*"[^>]*>([\s\S]*?)</i);
+    var speedM = seg.match(/class="[^"]*\bspeed\b[^"]*"[^>]*>[\s\S]*?<span[^>]*>([\s\S]*?)</i);
+    var sizeM = seg.match(/class="[^"]*\bsize\b[^"]*"[^>]*>([\s\S]*?)</i);
+    out.push({
+      url: urlM[1],
+      quality: qualM ? qualM[1] : '',
+      name: nameM ? nameM[1].trim() : '',
+      speed: speedM ? speedM[1].trim() : '',
+      size: sizeM ? sizeM[1].trim() : ''
+    });
+  }
+  return out;
+}
+
+/* ================= TMDB title resolution (mirrors vietstream.js) =================
+ * The Nuvio runtime calls getStreams(tmdbId, mediaType, season, episode) with a TMDB id.
+ * ShowBox search is title-based, so resolve the id -> title via TMDB first (key is injected
+ * by the runtime as globalThis.TMDB_API_KEY). */
+
+var SB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+async function fetchJson(url, headers) {
+  try {
+    var res = await fetch(url, { method: 'GET', headers: headers || { 'User-Agent': SB_UA } });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (e) {
+    return null;
+  }
+}
+
+function normTitle(str) {
+  if (!str) return '';
+  return String(str)
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\u0111/g, 'd')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+async function tmdbInfo(tmdbId, type) {
+  var key = globalThis.TMDB_API_KEY;
+  if (!key) {
+    console.warn('ShowBox: TMDB_API_KEY khong co san');
+    return null;
+  }
+  var data = await fetchJson(
+    'https://api.themoviedb.org/3/' + type + '/' + tmdbId + '?api_key=' + key + '&language=vi-VN'
+  );
+  if (!data) return null;
+  var viTitle = data.title || data.name || '';
+  var original = data.original_title || data.original_name || '';
+  var dateStr = data.release_date || data.first_air_date || '';
+  var year = parseInt(String(dateStr).slice(0, 4), 10) || null;
+  // ShowBox is an international catalog keyed by ORIGINAL title — put it first, then the VI title.
+  var titles = [];
+  [original, viTitle].forEach(function (t) {
+    var n = normTitle(t);
+    if (t && n && titles.indexOf(t) < 0) titles.push(t);
+  });
+  return { titles: titles, year: year, mediaType: type, tmdbId: String(tmdbId) };
+}
+
+/* ============================== Entry point (runtime contract) ============================== */
+
+// Nuvio calls getStreams(tmdbId, mediaType, season, episode). Resolve the id to a title, then search.
+async function getStreams(tmdbId, mediaType, season, episode) {
+  var type = (mediaType === 'tv' || mediaType === 'series' || mediaType === 'show') ? 'tv' : 'movie';
+  var info = await tmdbInfo(String(tmdbId), type);
+  if (!info || !info.titles || !info.titles.length) {
+    console.warn('ShowBox: khong tim thay title cho TMDB ' + tmdbId);
+    return [];
+  }
+  console.log('ShowBox: ' + type + ' ' + tmdbId + ' | titles: ' + info.titles.join(' | ') + ' | year: ' + info.year);
+  return showboxStreams(info, type, season, episode);
+}
+
+/* ============================== Core flow (resolved info -> streams) ============================== */
+
+async function showboxStreams(info, type, season, episode) {
+  var streams = [];
+  var isSeries = type === 'tv' || type === 'series';
+  var cookie = febCookie();
+
+  // 1) Search ShowBox by title
+  var titles = (info && info.titles) || [];
+  if (!titles.length) return streams;
+  var searchType = isSeries ? 'tv' : 'movie';
+  var hits = [];
+  var seenId = {};
+  for (var ti = 0; ti < titles.length; ti++) {
+    var found = await showboxSearch(titles[ti], searchType, 1, 20);
+    var arr = Array.isArray(found) ? found : (found && (found.list || found.items || found.data)) || [];
+    if (!Array.isArray(arr)) continue;
+    for (var fi = 0; fi < arr.length; fi++) {
+      var it = arr[fi];
+      if (it && it.id && !seenId[it.id]) { seenId[it.id] = true; hits.push(it); }
+    }
+    if (hits.length) break; // first title with results wins (titles are ordered by preference)
+  }
+  if (!hits.length) return streams;
+
+  // pick best candidate (simple: prefer exact title match; ShowBox results are already ranked)
+  var cand = hits[0];
+
+  // 2) Bridge to FebBox share key
+  var shareKey = await showboxShareKey(cand.id, cand.box_type);
+  if (!shareKey) return streams;
+
+  // 3) FebCloud file list -> locate video file(s)
+  var fileList = await febFileList(shareKey, 0, cookie);
+  if (!Array.isArray(fileList) || !fileList.length) return streams;
+
+  // For series, navigate into season folder if present; else pick video files.
+  var targetFiles = [];
+  if (isSeries) {
+    var sNum = parseInt(season, 10) || 1;
+    // find a directory matching the season, or fall back to all dirs
+    var dirs = fileList.filter(function (f) { return f && f.is_dir; });
+    var seasonDir = null;
+    for (var di = 0; di < dirs.length; di++) {
+      if (String(dirs[di].name).indexOf(String(sNum)) >= 0 || /season|mua/i.test(String(dirs[di].name))) { seasonDir = dirs[di]; break; }
+    }
+    if (seasonDir) {
+      var sub = await febFileList(shareKey, seasonDir.fid, cookie);
+      if (Array.isArray(sub)) {
+        var eNum = parseInt(episode, 10) || 1;
+        targetFiles = sub.filter(function (f) {
+          return f && !f.is_dir && /\.(mp4|mkv|avi|ts|m2ts|mov)$/i.test(String(f.name)) && episodeMatches(f, eNum);
+        });
+        if (!targetFiles.length) targetFiles = sub.filter(function (f) { return f && !f.is_dir && /\.(mp4|mkv|avi|ts)$/i.test(String(f.name)); });
+      }
+    } else {
+      targetFiles = fileList.filter(function (f) { return f && !f.is_dir && /\.(mp4|mkv|avi|ts)$/i.test(String(f.name)); });
+    }
+  } else {
+    targetFiles = fileList.filter(function (f) { return f && !f.is_dir && /\.(mp4|mkv|avi|ts|mov)$/i.test(String(f.name)); });
+  }
+  if (!targetFiles.length) return streams;
+
+  // 4) For each target file, get quality list -> stream URLs
+  var maxFiles = Math.min(targetFiles.length, 3);
+  for (var fi2 = 0; fi2 < maxFiles; fi2++) {
+    var file = targetFiles[fi2];
+    var quals = await febVideoQualities(shareKey, file.fid, cookie);
+    if (!Array.isArray(quals) || !quals.length) continue;
+    for (var qi = 0; qi < quals.length; qi++) {
+      var q = quals[qi];
+      if (!q || !q.url) continue;
+      var quality = qualityFromLabel(q.quality || q.name);
+      streams.push({
+        name: 'ShowBox · FebBox',
+        title: [isSeries ? ('Tập ' + (episode || 1)) : 'Full', quality, q.size].filter(Boolean).join(' • ') + (cand.title ? ' • ' + cand.title : ''),
+        url: q.url,
+        quality: quality || 'HD',
+        type: /\.m3u8/i.test(q.url) ? 'hls' : 'mp4',
+        language: 'en',
+        provider: 'ShowBox',
+        headers: { 'User-Agent': FEB_UA, 'Referer': 'https://www.febcloud.com/', 'Cookie': febCookieHeader(cookie) }
+      });
+    }
+  }
+  return streams;
+}
+
+function episodeMatches(file, epNum) {
+  var name = String(file.name || '');
+  var m = name.match(/(?:EP?|Episode|Tập|E)[\s._-]*(\d{1,3})/i);
+  if (m) return parseInt(m[1], 10) === epNum;
+  var num = name.match(/(\d{1,3})(?:\D|$)/);
+  if (num) return parseInt(num[1], 10) === epNum;
+  return false;
+}
+
+function qualityFromLabel(label) {
+  var s = String(label || '').toLowerCase();
+  if (/2160|4k|uhd/.test(s)) return '4K';
+  if (/1080/.test(s)) return '1080p';
+  if (/720/.test(s)) return '720p';
+  if (/480/.test(s)) return '480p';
+  return '';
+}
+
+/* ============================== Exports ============================== */
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    getStreams: getStreams,          // entry point (runtime contract: tmdbId, mediaType, season, episode)
+    showboxStreams: showboxStreams,  // core flow (resolved info object) — exported for tests
+    tmdbInfo: tmdbInfo,
+    normTitle: normTitle,
+    fetchJson: fetchJson,
+    md5Hex: md5Hex,
+    showboxTripleDesEncryptBase64: showboxTripleDesEncryptBase64,
+    b64EncodeBytes: b64EncodeBytes,
+    b64DecodeBytes: b64DecodeBytes,
+    utf8Encode: utf8Encode,
+    parseFileQualities: parseFileQualities,
+    qualityFromLabel: qualityFromLabel,
+    episodeMatches: episodeMatches,
+    showboxRequest: showboxRequest,
+    showboxSearch: showboxSearch,
+    showboxMovieDetail: showboxMovieDetail,
+    showboxShowDetail: showboxShowDetail,
+    showboxShareKey: showboxShareKey,
+    febFileList: febFileList,
+    febVideoQualities: febVideoQualities
+  };
+}
+if (typeof globalThis !== 'undefined') globalThis.getStreams = getStreams;
+if (typeof global !== 'undefined') global.getStreams = getStreams;
+if (typeof self !== 'undefined') self.getStreams = getStreams;

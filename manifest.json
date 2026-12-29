@@ -1,0 +1,24 @@
+{
+  "name": "Stream Nuvio Plugin",
+  "version": "1.0.0",
+  "description": "International movie & TV stream scraper plugin for Nuvio (ShowBox / FebBox).",
+  "author": "ting1996",
+  "scrapers": [
+    {
+      "id": "showbox",
+      "name": "ShowBox / FebBox (4K international)",
+      "description": "International movies & TV via the ShowBox catalog (com.tdo.showbox) streamed through FebBox/FebCloud. Reverse-engineered app API (3DES+MD5 signed) -> share bridge -> FebCloud quality list. Requires a FebBox/FebCloud `ui` cookie (Settings -> febboxCookie) for full quality/quota incl. 4K. NOTE: the showbox.media share bridge is Cloudflare-challenged — if no streams appear on-device, the bridge is being blocked there.",
+      "version": "1.0.0",
+      "author": "ting1996",
+      "supportedTypes": ["movie", "tv"],
+      "filename": "providers/showbox.js",
+      "enabled": true,
+      "logo": "https://raw.githubusercontent.com/ting1996/stream-nuvio-plugin/main/logo.svg",
+      "contentLanguage": ["en"],
+      "formats": ["hls", "mp4"],
+      "limited": false,
+      "disabledPlatforms": [],
+      "supportsExternalPlayer": true
+    }
+  ]
+}
