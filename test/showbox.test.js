@@ -200,3 +200,74 @@ test('getStreams returns no streams when the TMDB key is missing', async () => {
     globalThis.TMDB_API_KEY = realKey;
   }
 });
+
+/* ---------------- shareBridgeUrl & showboxShareKey ---------------- */
+
+test('shareBridgeUrl resolves default, full URL, origin-only, and query-string URLs', () => {
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  try {
+    delete globalThis.SCRAPER_SETTINGS;
+    assert.equal(sb.shareBridgeUrl(), 'https://www.showbox.media/index/share_link');
+
+    globalThis.SCRAPER_SETTINGS = { shareBridgeUrl: '  ' };
+    assert.equal(sb.shareBridgeUrl(), 'https://www.showbox.media/index/share_link');
+
+    globalThis.SCRAPER_SETTINGS = { shareBridgeUrl: 'https://mirror.example.com/custom/bridge/' };
+    assert.equal(sb.shareBridgeUrl(), 'https://mirror.example.com/custom/bridge');
+
+    globalThis.SCRAPER_SETTINGS = { shareBridgeUrl: 'https://mirror.example.com/' };
+    assert.equal(sb.shareBridgeUrl(), 'https://mirror.example.com/index/share_link');
+
+    globalThis.SCRAPER_SETTINGS = { shareBridgeUrl: 'https://proxy.example.com/share?region=us' };
+    assert.equal(sb.shareBridgeUrl(), 'https://proxy.example.com/share?region=us');
+  } finally {
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});
+
+test('showboxShareKey honors SCRAPER_SETTINGS.shareBridgeUrl, Referer, and existing query params', async () => {
+  const realFetch = global.fetch;
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  const calls = [];
+  global.fetch = mockFetch([
+    { match: 'proxy.example.com/share', res: { code: 0, data: { link: 'https://www.febcloud.com/s/CUSTOM99' } } }
+  ], calls);
+  globalThis.SCRAPER_SETTINGS = { shareBridgeUrl: 'https://proxy.example.com/share?region=us' };
+  try {
+    const key = await sb.showboxShareKey(4059, 1);
+    assert.equal(key, 'CUSTOM99');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://proxy.example.com/share?region=us&id=4059&type=1');
+    assert.equal(calls[0].headers.Referer, 'https://proxy.example.com/');
+  } finally {
+    global.fetch = realFetch;
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});
+
+test('showboxShareKey warns and returns null on non-OK HTTP status and fetch errors', async () => {
+  const realFetch = global.fetch;
+  const realWarn = console.warn;
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(' '));
+  globalThis.SCRAPER_SETTINGS = { shareBridgeUrl: 'https://bridge.example.com/index/share_link' };
+  try {
+    global.fetch = async () => ({ ok: false, status: 403, json: async () => null });
+    assert.equal(await sb.showboxShareKey(4059, 1), null);
+    assert.ok(warnings.some(w => w.includes('HTTP 403') && w.includes('bridge.example.com')), 'expected HTTP 403 warning');
+
+    warnings.length = 0;
+    global.fetch = async () => {
+      const err = new TypeError('fetch failed');
+      err.cause = { code: 'ECONNREFUSED' };
+      throw err;
+    };
+    assert.equal(await sb.showboxShareKey(4059, 1), null);
+    assert.ok(warnings.some(w => w.includes('fetch failed') && w.includes('ECONNREFUSED')), 'expected fetch error + cause code warning');
+  } finally {
+    global.fetch = realFetch;
+    console.warn = realWarn;
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});

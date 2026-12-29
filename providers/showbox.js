@@ -435,19 +435,49 @@ function febCookieHeader(cookie) {
   return c.indexOf('ui=') === 0 ? c : 'ui=' + c;
 }
 
+var DEFAULT_SHARE_BRIDGE_URL = 'https://www.showbox.media/index/share_link';
+
+function shareBridgeUrl() {
+  try {
+    var st = globalThis.SCRAPER_SETTINGS || {};
+    var raw = st.shareBridgeUrl ? String(st.shareBridgeUrl).trim() : '';
+    if (!raw) return DEFAULT_SHARE_BRIDGE_URL;
+    var cleaned = raw.replace(/\/+$/, '');
+    if (/^https?:\/\/[^\/]+$/i.test(cleaned)) {
+      return cleaned + '/index/share_link';
+    }
+    return cleaned;
+  } catch (e) { /* ignore */ }
+  return DEFAULT_SHARE_BRIDGE_URL;
+}
+
 // Bridge: ShowBox id -> FebBox share key. showbox.media is Cloudflare-challenged; may fail on-plain HTTP.
 async function showboxShareKey(id, boxType) {
+  var base = shareBridgeUrl();
+  var sep = base.indexOf('?') >= 0 ? '&' : '?';
+  var url = base + sep + 'id=' + encodeURIComponent(id) + '&type=' + encodeURIComponent(boxType);
+  var originMatch = base.match(/^(https?:\/\/[^\/]+)/i);
+  var referer = originMatch ? (originMatch[1] + '/') : 'https://www.showbox.media/';
   try {
-    var res = await fetch('https://www.showbox.media/index/share_link?id=' + encodeURIComponent(id) + '&type=' + encodeURIComponent(boxType), {
-      headers: { 'User-Agent': FEB_UA, 'Accept': 'application/json', 'Referer': 'https://www.showbox.media/' }
+    var res = await fetch(url, {
+      headers: { 'User-Agent': FEB_UA, 'Accept': 'application/json', 'Referer': referer }
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      console.warn('ShowBox: share bridge HTTP ' + res.status + ' (' + base + ')');
+      return null;
+    }
     var data = await res.json();
     var link = data && data.data && data.data.link;
-    if (!link) return null;
+    if (!link) {
+      console.warn('ShowBox: share bridge returned no link (' + base + ')');
+      return null;
+    }
     var parts = String(link).split('/');
     return parts[parts.length - 1] || null;
   } catch (e) {
+    var msg = (e && e.message) ? String(e.message) : String(e);
+    if (e && e.cause && e.cause.code) msg += ' (' + e.cause.code + ')';
+    console.warn('ShowBox: share bridge failed: ' + msg + ' (' + base + ')');
     return null;
   }
 }
@@ -719,6 +749,7 @@ if (typeof module !== 'undefined' && module.exports) {
     showboxSearch: showboxSearch,
     showboxMovieDetail: showboxMovieDetail,
     showboxShowDetail: showboxShowDetail,
+    shareBridgeUrl: shareBridgeUrl,
     showboxShareKey: showboxShareKey,
     febFileList: febFileList,
     febVideoQualities: febVideoQualities

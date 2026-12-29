@@ -24,13 +24,17 @@ https://raw.githubusercontent.com/ting1996/stream-nuvio-plugin/main/manifest.jso
 
 A FebBox `ui` cookie is required for full quality and quota (including 4K):
 
-1. Sign in to [febbox.com](https://www.febbox.com) (Google login works, including new accounts).
-2. Open DevTools (`F12`) → **Application** → **Cookies** → `https://www.febbox.com` and copy the value of the **`ui`** cookie.
+1. Sign in to [febcloud.com](https://www.febcloud.com) / [febbox.com](https://www.febbox.com) (Google login works, including new accounts). Note that the plugin sends the `ui` cookie to `www.febcloud.com`, so prefer copying it from `https://www.febcloud.com` if `febbox.com` gives a different session.
+2. Open DevTools (`F12`) → **Application** → **Cookies** → `https://www.febcloud.com` (or `https://www.febbox.com`) and copy the value of the **`ui`** cookie.
 3. Do not log out (keeps the session token valid). Paste it in **Settings → Plugins → repo → ShowBox/FebBox → settings**:
    ```json
-   { "febboxCookie": "YOUR_UI_COOKIE_VALUE" }
+   {
+     "febboxCookie": "YOUR_UI_COOKIE_VALUE",
+     "shareBridgeUrl": "https://www.showbox.media/index/share_link"
+   }
    ```
-   (Both raw value and `ui=...` prefix are accepted — the plugin normalizes it automatically.)
+   - `febboxCookie`: both raw value and `ui=...` prefix are accepted — the plugin normalizes it automatically.
+   - `shareBridgeUrl` *(optional)*: overrides the default `https://www.showbox.media/index/share_link` bridge endpoint (if you provide only an origin like `https://mirror.example.com`, `/index/share_link` is appended automatically).
 
 ## Flow
 
@@ -41,7 +45,7 @@ A FebBox `ui` cookie is required for full quality and quota (including 4K):
 `showbox.media/index/share_link` is protected by a Cloudflare JS challenge (direct `curl` / Node requests from outside are typically blocked). Residential IPs / on-device app stacks may pass. If no streams appear:
 
 - Check **Settings → Plugin Tester** logs.
-- If `shareKey` is `null` or the bridge fails, Cloudflare is blocking the bridge (a proxy would be required).
+- If `shareKey` is `null` or the bridge fails, check the `ShowBox: share bridge ...` warning in the logs (HTTP status vs. network error such as `ECONNREFUSED`). If `showbox.media` is blocked or unreachable from your network, you can try a VPN, alternate DNS, or configure `SCRAPER_SETTINGS.shareBridgeUrl` to point at a reachable mirror/relay.
 - If a `shareKey` is returned but no streams appear, check your `febboxCookie` or content availability.
 
 ## Technical Notes
@@ -56,6 +60,13 @@ A FebBox `ui` cookie is required for full quality and quota (including 4K):
 # Offline unit, integration, and crypto vector tests
 npm test
 
-# Live API probe (requires network; share bridge may be blocked by Cloudflare)
+# Live API probe (requires network; share bridge may be blocked/unreachable)
 node test/showbox-live.cjs inception
+
+# Optional env vars for live testing:
+#   FEBBOX_COOKIE=<ui cookie>         sent to FebCloud (never printed)
+#   SHARE_BRIDGE_URL=<custom url>     overrides default showbox.media bridge
+#   SHARE_KEY=<febbox share key>      fallback if the bridge fails, to test steps 4-5
+FEBBOX_COOKIE="YOUR_UI_COOKIE" SHARE_BRIDGE_URL="https://mirror.example.com" node test/showbox-live.cjs inception
+FEBBOX_COOKIE="YOUR_UI_COOKIE" SHARE_KEY="YOUR_SHARE_KEY" node test/showbox-live.cjs inception
 ```
