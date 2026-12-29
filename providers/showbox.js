@@ -728,11 +728,39 @@ function qualityFromLabel(label) {
   return '';
 }
 
+/* ============================== Settings UI (Nuvio contract) ============================== */
+
+async function onSettings() {
+  return [
+    { type: 'header', label: 'ShowBox / FebBox Settings' },
+    {
+      type: 'text',
+      key: 'febboxCookie',
+      label: 'FebBox / FebCloud Cookie (ui)',
+      description: 'Paste your FebCloud/FebBox ui cookie value (raw eyJ... token or ui=...). Required for full quality (including 4K) and quota.',
+      placeholder: 'eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...',
+      isPassword: true
+    },
+    {
+      type: 'text',
+      key: 'shareBridgeUrl',
+      label: 'Share Bridge URL (optional)',
+      description: 'Override the default https://www.showbox.media/index/share_link bridge if blocked on your network.',
+      placeholder: 'https://www.showbox.media/index/share_link'
+    },
+    {
+      type: 'info',
+      label: 'Sign in to febcloud.com (or febbox.com), open DevTools -> Application -> Cookies -> copy the "ui" cookie value, and do not log out.'
+    }
+  ];
+}
+
 /* ============================== Exports ============================== */
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     getStreams: getStreams,          // entry point (runtime contract: tmdbId, mediaType, season, episode)
+    onSettings: onSettings,          // Nuvio in-app settings schema (requires hasSettings: true in manifest.json)
     showboxStreams: showboxStreams,  // core flow (resolved info object) — exported for tests
     tmdbInfo: tmdbInfo,
     normTitle: normTitle,
@@ -755,6 +783,6 @@ if (typeof module !== 'undefined' && module.exports) {
     febVideoQualities: febVideoQualities
   };
 }
-if (typeof globalThis !== 'undefined') globalThis.getStreams = getStreams;
-if (typeof global !== 'undefined') global.getStreams = getStreams;
-if (typeof self !== 'undefined') self.getStreams = getStreams;
+if (typeof globalThis !== 'undefined') { globalThis.getStreams = getStreams; globalThis.onSettings = onSettings; }
+if (typeof global !== 'undefined') { global.getStreams = getStreams; global.onSettings = onSettings; }
+if (typeof self !== 'undefined') { self.getStreams = getStreams; self.onSettings = onSettings; }

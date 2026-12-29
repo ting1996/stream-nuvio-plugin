@@ -26,15 +26,9 @@ A FebBox `ui` cookie is required for full quality and quota (including 4K):
 
 1. Sign in to [febcloud.com](https://www.febcloud.com) / [febbox.com](https://www.febbox.com) (Google login works, including new accounts). Note that the plugin sends the `ui` cookie to `www.febcloud.com`, so prefer copying it from `https://www.febcloud.com` if `febbox.com` gives a different session.
 2. Open DevTools (`F12`) → **Application** → **Cookies** → `https://www.febcloud.com` (or `https://www.febbox.com`) and copy the value of the **`ui`** cookie.
-3. Do not log out (keeps the session token valid). Paste it in **Settings → Plugins → repo → ShowBox/FebBox → settings**:
-   ```json
-   {
-     "febboxCookie": "YOUR_UI_COOKIE_VALUE",
-     "shareBridgeUrl": "https://www.showbox.media/index/share_link"
-   }
-   ```
-   - `febboxCookie`: both raw value and `ui=...` prefix are accepted — the plugin normalizes it automatically.
-   - `shareBridgeUrl` *(optional)*: overrides the default `https://www.showbox.media/index/share_link` bridge endpoint (if you provide only an origin like `https://mirror.example.com`, `/index/share_link` is appended automatically).
+3. Do not log out (keeps the session token valid). In Nuvio, open **Settings → Plugins → Stream Nuvio Plugin → ShowBox / FebBox (4K international) → ⚙️ Settings**:
+   - **FebBox / FebCloud Cookie (ui)**: paste the `ui` cookie value (both raw value and `ui=...` prefix are accepted — the plugin normalizes it automatically).
+   - **Share Bridge URL** *(optional)*: overrides the default `https://www.showbox.media/index/share_link` bridge endpoint (if you provide only an origin like `https://mirror.example.com`, `/index/share_link` is appended automatically).
 
 ## Flow
 

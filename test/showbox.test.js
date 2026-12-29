@@ -271,3 +271,27 @@ test('showboxShareKey warns and returns null on non-OK HTTP status and fetch err
     globalThis.SCRAPER_SETTINGS = prevSettings;
   }
 });
+
+/* ---------------- manifest.json & onSettings ---------------- */
+
+test('manifest.json enables hasSettings on showbox scraper', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
+  const showbox = manifest.scrapers.find(s => s.id === 'showbox');
+  assert.ok(showbox, 'showbox scraper entry present');
+  assert.equal(showbox.hasSettings, true);
+});
+
+test('onSettings returns febboxCookie and shareBridgeUrl schema and binds globalThis.onSettings', async () => {
+  assert.equal(globalThis.onSettings, sb.onSettings);
+  const fields = await sb.onSettings();
+  assert.ok(Array.isArray(fields) && fields.length >= 2);
+  const cookieField = fields.find(f => f.key === 'febboxCookie');
+  assert.ok(cookieField, 'febboxCookie field present');
+  assert.equal(cookieField.type, 'text');
+  assert.equal(cookieField.isPassword, true);
+  const bridgeField = fields.find(f => f.key === 'shareBridgeUrl');
+  assert.ok(bridgeField, 'shareBridgeUrl field present');
+  assert.equal(bridgeField.type, 'text');
+});
