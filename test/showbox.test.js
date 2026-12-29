@@ -294,4 +294,92 @@ test('onSettings returns febboxCookie and shareBridgeUrl schema and binds global
   const bridgeField = fields.find(f => f.key === 'shareBridgeUrl');
   assert.ok(bridgeField, 'shareBridgeUrl field present');
   assert.equal(bridgeField.type, 'text');
+  const tmdbField = fields.find(f => f.key === 'tmdbApiKey');
+  assert.ok(tmdbField, 'tmdbApiKey field present');
+  assert.equal(tmdbField.type, 'text');
+  assert.equal(tmdbField.isPassword, true);
+  const debugField = fields.find(f => f.key === 'debugMode');
+  assert.ok(debugField, 'debugMode field present');
+  assert.equal(debugField.type, 'toggle');
+  assert.equal(debugField.defaultValue, false);
+});
+
+test('getStreams uses SCRAPER_SETTINGS.tmdbApiKey fallback when global TMDB_API_KEY is missing', async () => {
+  const realFetch = global.fetch;
+  const prevKey = globalThis.TMDB_API_KEY;
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  const calls = [];
+  globalThis.TMDB_API_KEY = '';
+  globalThis.SCRAPER_SETTINGS = { tmdbApiKey: 'settings-tmdb-key', febboxCookie: 'ck123' };
+  global.fetch = mockFetch([
+    { match: 'api.themoviedb.org', res: { title: 'Inception', original_title: 'Inception', release_date: '2010-07-15' } },
+    { match: 'shegu.net', res: { code: 0, data: [{ id: 4059, box_type: 1, title: 'Inception' }] } },
+    { match: 'showbox.media/index/share_link', res: { code: 0, data: { link: 'https://www.febcloud.com/s/FALLBACK1' } } },
+    { match: 'file_share_list', res: { code: 0, data: { file_list: [{ name: 'Inception.2010.mkv', fid: 'f1', is_dir: 0 }] } } },
+    { match: 'video_quality_list', res: { html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/1080.m3u8" data-quality="1080p"><span class="name">1080p</span></div>' } }
+  ], calls);
+  try {
+    const streams = await sb.getStreams('27205', 'movie');
+    assert.equal(streams.length, 1);
+    const tmdbCall = calls.find(c => c.url.includes('api.themoviedb.org'));
+    assert.ok(tmdbCall && tmdbCall.url.includes('api_key=settings-tmdb-key'));
+  } finally {
+    global.fetch = realFetch;
+    globalThis.TMDB_API_KEY = prevKey;
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});
+
+test('debugMode returns diagnostic item for missing TMDB key, bridge HTTP 403, and FebCloud errors without leaking cookie', async () => {
+  const realFetch = global.fetch;
+  const prevKey = globalThis.TMDB_API_KEY;
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  const SECRET_COOKIE = 'super-secret-cookie-value';
+  try {
+    // (a) Missing TMDB key with debugMode: true
+    globalThis.TMDB_API_KEY = '';
+    globalThis.SCRAPER_SETTINGS = { febboxCookie: SECRET_COOKIE, debugMode: true };
+    global.fetch = mockFetch([], null);
+    let out = await sb.getStreams('27205', 'movie');
+    assert.equal(out.length, 1);
+    assert.equal(out[0].name, 'ShowBox · Debug');
+    assert.match(out[0].title, /TMDB_API_KEY missing/);
+    assert.match(out[0].title, /cookie=yes/);
+    assert.ok(!out[0].title.includes(SECRET_COOKIE));
+
+    // (a2) Default debugMode: false returns []
+    globalThis.SCRAPER_SETTINGS = { febboxCookie: SECRET_COOKIE };
+    out = await sb.getStreams('27205', 'movie');
+    assert.equal(out.length, 0);
+
+    // (b) Bridge HTTP 403
+    globalThis.SCRAPER_SETTINGS = { febboxCookie: SECRET_COOKIE, debugMode: true };
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('shegu.net')) return { ok: true, status: 200, json: async () => ({ code: 0, data: [{ id: 4059, box_type: 1, title: 'Inception' }] }) };
+      return { ok: false, status: 403, json: async () => null };
+    };
+    out = await sb.showboxStreams({ titles: ['Inception'] }, 'movie');
+    assert.equal(out.length, 1);
+    assert.equal(out[0].name, 'ShowBox · Debug');
+    assert.match(out[0].title, /bridge HTTP 403/);
+    assert.ok(!out[0].title.includes(SECRET_COOKIE));
+
+    // (c) FebCloud file_share_list error
+    global.fetch = mockFetch([
+      { match: 'shegu.net', res: { code: 0, data: [{ id: 4059, box_type: 1, title: 'Inception' }] } },
+      { match: 'showbox.media/index/share_link', res: { code: 0, data: { link: 'https://www.febcloud.com/s/KEY1' } } },
+      { match: 'file_share_list', res: { code: -1, msg: 'Please login' } }
+    ], null);
+    out = await sb.showboxStreams({ titles: ['Inception'] }, 'movie');
+    assert.equal(out.length, 1);
+    assert.equal(out[0].name, 'ShowBox · Debug');
+    assert.match(out[0].title, /file_share_list/);
+    assert.match(out[0].title, /Please login/);
+    assert.ok(!out[0].title.includes(SECRET_COOKIE));
+  } finally {
+    global.fetch = realFetch;
+    globalThis.TMDB_API_KEY = prevKey;
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
 });

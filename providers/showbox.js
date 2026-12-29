@@ -451,8 +451,50 @@ function shareBridgeUrl() {
   return DEFAULT_SHARE_BRIDGE_URL;
 }
 
+function debugEnabled() {
+  try {
+    var st = globalThis.SCRAPER_SETTINGS || {};
+    return st.debugMode === true || st.debugMode === 'true';
+  } catch (e) { /* ignore */ }
+  return false;
+}
+
+function tmdbApiKey() {
+  try {
+    if (globalThis.TMDB_API_KEY) {
+      var gk = String(globalThis.TMDB_API_KEY).trim();
+      if (gk) return gk;
+    }
+    var st = globalThis.SCRAPER_SETTINGS || {};
+    if (st.tmdbApiKey) {
+      var sk = String(st.tmdbApiKey).trim();
+      if (sk) return sk;
+    }
+  } catch (e) { /* ignore */ }
+  return '';
+}
+
+function debugStream(reason) {
+  if (!debugEnabled()) return [];
+  return [{
+    name: 'ShowBox · Debug',
+    title: String(reason || 'Unknown failure'),
+    url: 'https://debug.invalid/showbox',
+    quality: 'DEBUG',
+    type: 'mp4',
+    language: 'en',
+    provider: 'ShowBox'
+  }];
+}
+
+function formatErr(e) {
+  var msg = (e && e.message) ? String(e.message) : String(e);
+  if (e && e.cause && e.cause.code) msg += ' (' + e.cause.code + ')';
+  return msg;
+}
+
 // Bridge: ShowBox id -> FebBox share key. showbox.media is Cloudflare-challenged; may fail on-plain HTTP.
-async function showboxShareKey(id, boxType) {
+async function showboxShareKey(id, boxType, diag) {
   var base = shareBridgeUrl();
   var sep = base.indexOf('?') >= 0 ? '&' : '?';
   var url = base + sep + 'id=' + encodeURIComponent(id) + '&type=' + encodeURIComponent(boxType);
@@ -463,26 +505,30 @@ async function showboxShareKey(id, boxType) {
       headers: { 'User-Agent': FEB_UA, 'Accept': 'application/json', 'Referer': referer }
     });
     if (!res.ok) {
-      console.warn('ShowBox: share bridge HTTP ' + res.status + ' (' + base + ')');
+      var httpErr = 'bridge HTTP ' + res.status + ' (' + base + ')';
+      if (diag) diag.error = httpErr;
+      console.warn('ShowBox: share ' + httpErr);
       return null;
     }
     var data = await res.json();
     var link = data && data.data && data.data.link;
     if (!link) {
-      console.warn('ShowBox: share bridge returned no link (' + base + ')');
+      var noLinkErr = 'bridge returned no link (' + base + ')';
+      if (diag) diag.error = noLinkErr;
+      console.warn('ShowBox: share ' + noLinkErr);
       return null;
     }
     var parts = String(link).split('/');
     return parts[parts.length - 1] || null;
   } catch (e) {
-    var msg = (e && e.message) ? String(e.message) : String(e);
-    if (e && e.cause && e.cause.code) msg += ' (' + e.cause.code + ')';
-    console.warn('ShowBox: share bridge failed: ' + msg + ' (' + base + ')');
+    var fetchErr = 'bridge failed: ' + formatErr(e) + ' (' + base + ')';
+    if (diag) diag.error = fetchErr;
+    console.warn('ShowBox: share ' + fetchErr);
     return null;
   }
 }
 
-async function febFileList(shareKey, parentId, cookie) {
+async function febFileList(shareKey, parentId, cookie, diag) {
   var url = 'https://www.febcloud.com/file/file_share_list?share_key=' + encodeURIComponent(shareKey) +
             '&pwd=&parent_id=' + encodeURIComponent(parentId || 0) + '&is_html=0';
   try {
@@ -495,16 +541,35 @@ async function febFileList(shareKey, parentId, cookie) {
         'Cookie': febCookieHeader(cookie)
       }
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      var httpErr = 'file_share_list HTTP ' + res.status;
+      if (diag) diag.error = httpErr;
+      console.warn('ShowBox: ' + httpErr);
+      return null;
+    }
     var data = await res.json();
-    return (data && data.data && data.data.file_list) || null;
+    var list = data && data.data && data.data.file_list;
+    if (!Array.isArray(list)) {
+      var detail = '';
+      if (data && (data.code != null || data.msg)) {
+        detail = ' code=' + data.code + (data.msg ? ' msg=' + data.msg : '');
+      }
+      var emptyErr = 'file_share_list empty/invalid' + detail;
+      if (diag) diag.error = emptyErr;
+      console.warn('ShowBox: ' + emptyErr);
+      return null;
+    }
+    return list;
   } catch (e) {
+    var fetchErr = 'file_share_list failed: ' + formatErr(e);
+    if (diag) diag.error = fetchErr;
+    console.warn('ShowBox: ' + fetchErr);
     return null;
   }
 }
 
 // video_quality_list returns JSON { html: "..." }; parse the .file_quality blocks inside.
-async function febVideoQualities(shareKey, fid, cookie) {
+async function febVideoQualities(shareKey, fid, cookie, diag) {
   var url = 'https://www.febcloud.com/console/video_quality_list?fid=' + encodeURIComponent(fid);
   try {
     var res = await fetch(url, {
@@ -516,11 +581,29 @@ async function febVideoQualities(shareKey, fid, cookie) {
         'Cookie': febCookieHeader(cookie)
       }
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      var httpErr = 'video_quality_list HTTP ' + res.status;
+      if (diag) diag.error = httpErr;
+      console.warn('ShowBox: ' + httpErr);
+      return null;
+    }
     var data = await res.json();
     var html = (data && data.html) || '';
-    return parseFileQualities(html);
+    var parsed = parseFileQualities(html);
+    if (!parsed.length) {
+      var detail = '';
+      if (data && (data.code != null || data.msg)) {
+        detail = ' code=' + data.code + (data.msg ? ' msg=' + data.msg : '');
+      }
+      var noQualErr = 'video_quality_list 0 qualities' + detail;
+      if (diag) diag.error = noQualErr;
+      console.warn('ShowBox: ' + noQualErr);
+    }
+    return parsed;
   } catch (e) {
+    var fetchErr = 'video_quality_list failed: ' + formatErr(e);
+    if (diag) diag.error = fetchErr;
+    console.warn('ShowBox: ' + fetchErr);
     return null;
   }
 }
@@ -585,16 +668,20 @@ function normTitle(str) {
     .trim();
 }
 
-async function tmdbInfo(tmdbId, type) {
-  var key = globalThis.TMDB_API_KEY;
+async function tmdbInfo(tmdbId, type, diag) {
+  var key = tmdbApiKey();
   if (!key) {
+    if (diag) diag.error = 'TMDB_API_KEY missing (set optional TMDB API Key in Settings)';
     console.warn('ShowBox: TMDB_API_KEY khong co san');
     return null;
   }
   var data = await fetchJson(
     'https://api.themoviedb.org/3/' + type + '/' + tmdbId + '?api_key=' + key + '&language=vi-VN'
   );
-  if (!data) return null;
+  if (!data) {
+    if (diag) diag.error = 'TMDB lookup failed for ' + type + ' ' + tmdbId;
+    return null;
+  }
   var viTitle = data.title || data.name || '';
   var original = data.original_title || data.original_name || '';
   var dateStr = data.release_date || data.first_air_date || '';
@@ -613,10 +700,11 @@ async function tmdbInfo(tmdbId, type) {
 // Nuvio calls getStreams(tmdbId, mediaType, season, episode). Resolve the id to a title, then search.
 async function getStreams(tmdbId, mediaType, season, episode) {
   var type = (mediaType === 'tv' || mediaType === 'series' || mediaType === 'show') ? 'tv' : 'movie';
-  var info = await tmdbInfo(String(tmdbId), type);
+  var diag = {};
+  var info = await tmdbInfo(String(tmdbId), type, diag);
   if (!info || !info.titles || !info.titles.length) {
     console.warn('ShowBox: khong tim thay title cho TMDB ' + tmdbId);
-    return [];
+    return debugStream((diag.error || ('TMDB no title for ' + tmdbId)) + ' | cookie=' + (febCookie() ? 'yes' : 'no'));
   }
   console.log('ShowBox: ' + type + ' ' + tmdbId + ' | titles: ' + info.titles.join(' | ') + ' | year: ' + info.year);
   return showboxStreams(info, type, season, episode);
@@ -628,10 +716,11 @@ async function showboxStreams(info, type, season, episode) {
   var streams = [];
   var isSeries = type === 'tv' || type === 'series';
   var cookie = febCookie();
+  var cookieFlag = ' | cookie=' + (cookie ? 'yes' : 'no');
 
   // 1) Search ShowBox by title
   var titles = (info && info.titles) || [];
-  if (!titles.length) return streams;
+  if (!titles.length) return debugStream('no search titles' + cookieFlag);
   var searchType = isSeries ? 'tv' : 'movie';
   var hits = [];
   var seenId = {};
@@ -645,18 +734,22 @@ async function showboxStreams(info, type, season, episode) {
     }
     if (hits.length) break; // first title with results wins (titles are ordered by preference)
   }
-  if (!hits.length) return streams;
+  if (!hits.length) return debugStream('search 0 hits for ' + titles.join('/') + cookieFlag);
 
   // pick best candidate (simple: prefer exact title match; ShowBox results are already ranked)
   var cand = hits[0];
 
   // 2) Bridge to FebBox share key
-  var shareKey = await showboxShareKey(cand.id, cand.box_type);
-  if (!shareKey) return streams;
+  var bridgeDiag = {};
+  var shareKey = await showboxShareKey(cand.id, cand.box_type, bridgeDiag);
+  if (!shareKey) return debugStream((bridgeDiag.error || 'bridge returned null shareKey') + ' | id=' + cand.id + cookieFlag);
 
   // 3) FebCloud file list -> locate video file(s)
-  var fileList = await febFileList(shareKey, 0, cookie);
-  if (!Array.isArray(fileList) || !fileList.length) return streams;
+  var listDiag = {};
+  var fileList = await febFileList(shareKey, 0, cookie, listDiag);
+  if (!Array.isArray(fileList) || !fileList.length) {
+    return debugStream((listDiag.error || 'file_share_list returned 0 files') + cookieFlag);
+  }
 
   // For series, navigate into season folder if present; else pick video files.
   var targetFiles = [];
@@ -669,7 +762,8 @@ async function showboxStreams(info, type, season, episode) {
       if (String(dirs[di].name).indexOf(String(sNum)) >= 0 || /season|mua/i.test(String(dirs[di].name))) { seasonDir = dirs[di]; break; }
     }
     if (seasonDir) {
-      var sub = await febFileList(shareKey, seasonDir.fid, cookie);
+      var subDiag = {};
+      var sub = await febFileList(shareKey, seasonDir.fid, cookie, subDiag);
       if (Array.isArray(sub)) {
         var eNum = parseInt(episode, 10) || 1;
         targetFiles = sub.filter(function (f) {
@@ -683,13 +777,14 @@ async function showboxStreams(info, type, season, episode) {
   } else {
     targetFiles = fileList.filter(function (f) { return f && !f.is_dir && /\.(mp4|mkv|avi|ts|mov)$/i.test(String(f.name)); });
   }
-  if (!targetFiles.length) return streams;
+  if (!targetFiles.length) return debugStream('no video files in share' + cookieFlag);
 
   // 4) For each target file, get quality list -> stream URLs
   var maxFiles = Math.min(targetFiles.length, 3);
+  var qualDiag = {};
   for (var fi2 = 0; fi2 < maxFiles; fi2++) {
     var file = targetFiles[fi2];
-    var quals = await febVideoQualities(shareKey, file.fid, cookie);
+    var quals = await febVideoQualities(shareKey, file.fid, cookie, qualDiag);
     if (!Array.isArray(quals) || !quals.length) continue;
     for (var qi = 0; qi < quals.length; qi++) {
       var q = quals[qi];
@@ -707,6 +802,7 @@ async function showboxStreams(info, type, season, episode) {
       });
     }
   }
+  if (!streams.length) return debugStream((qualDiag.error || '0 playable qualities returned') + cookieFlag);
   return streams;
 }
 
@@ -747,6 +843,21 @@ async function onSettings() {
       label: 'Share Bridge URL (optional)',
       description: 'Override the default https://www.showbox.media/index/share_link bridge if blocked on your network.',
       placeholder: 'https://www.showbox.media/index/share_link'
+    },
+    {
+      type: 'text',
+      key: 'tmdbApiKey',
+      label: 'TMDB API Key (optional)',
+      description: 'Only needed if Nuvio does not provide TMDB_API_KEY automatically (use a free TMDB v3 API key).',
+      placeholder: 'TMDB v3 API key',
+      isPassword: true
+    },
+    {
+      type: 'toggle',
+      key: 'debugMode',
+      label: 'Debug Mode (show failure reason)',
+      description: 'When enabled and 0 streams are found, shows a diagnostic item in the stream list explaining which step failed.',
+      defaultValue: false
     },
     {
       type: 'info',
