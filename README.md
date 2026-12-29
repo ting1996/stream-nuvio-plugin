@@ -75,12 +75,21 @@ Then in Nuvio → Settings → Plugins → ShowBox / FebBox → Settings set
 The plugin tries the relay before the default bridge and falls back automatically if the
 relay is unreachable. Put the relay behind nginx/TLS (or a tunnel) if you expose it publicly.
 
-**Deploy on Render (free tier available):** the repo includes a `render.yaml` blueprint —
-Render Dashboard → *New → Blueprint* → connect this repo. The script reads the `PORT`
-env var Render injects (`npm start` is wired up). Note the free plan spins down after
-~15 min idle, so the first request after idle pays a ~30–60 s cold start; use a paid
-instance or an external keep-alive ping if that matters. Any host that can run a
-persistent Node process works (Railway, Fly.io, a $3 VPS, a Raspberry Pi, …).
+**Deploy on Render (Docker, free tier available):** the repo includes a `Dockerfile`
+and a `render.yaml` blueprint (`runtime: docker`) — Render Dashboard → *New →
+Blueprint* → connect this repo. The image is just `node:20-alpine` + the single
+relay script (zero npm dependencies), runs as the non-root `node` user, and reads
+the `PORT` env var Render injects. Verified locally:
+
+```bash
+docker build -t showbox-relay .
+docker run -e PORT=9000 -p 9000:9000 showbox-relay   # Render-style PORT injection
+```
+
+Note the free plan spins down after ~15 min idle, so the first request after idle
+pays a ~30–60 s cold start; use a paid instance or an external keep-alive ping if
+that matters. Any host that can run Docker works the same way (VPS, Railway,
+Fly.io, a Raspberry Pi, …) — or run it without Docker via `npm start`.
 
 **Why not Cloudflare Workers?** Workers are event-driven (no listening sockets), so the
 script can't run as-is — and a Worker rewrite can't do the origin-direct trick either:

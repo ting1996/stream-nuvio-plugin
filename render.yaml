@@ -1,18 +1,20 @@
 # Render blueprint for the ShowBox share-bridge relay (Cloudflare bypass).
 #
+# Deploys via the repo's Dockerfile (runtime: docker). The relay has zero npm
+# dependencies, so the image builds in seconds. Render injects the PORT env
+# var; relay/server.cjs reads it automatically and binds all interfaces.
+#
 # Deploy: Render Dashboard -> New -> Blueprint -> connect this repo.
-# Render injects the PORT env var; relay/server.cjs reads it automatically.
 # NOTE: the free plan spins down after ~15 min without traffic — first request
 # after idle pays a cold start (~30-60s). Use a paid instance (or an external
 # keep-alive ping) if that latency is unacceptable.
 services:
   - type: web
     name: showbox-bridge-relay
-    runtime: node
+    runtime: docker
+    dockerfilePath: ./Dockerfile
     plan: free
-    buildCommand: npm install
-    startCommand: npm start
     healthCheckPath: /
     envVars:
-      - key: NODE_VERSION
-        value: "20"
+      - key: NODE_ENV
+        value: production
