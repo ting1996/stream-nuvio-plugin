@@ -712,3 +712,263 @@ test('showboxStreams enriches matching/ORG streams, protects transcodes, dedupes
     globalThis.SCRAPER_SETTINGS = prevSettings;
   }
 });
+
+/* ---------------- Multi-cookie parsing, rotation & failover ---------------- */
+
+test('febCookies parses slots #1-#4, comma/newline/semicolon lists, and deduplicates ui= prefixes', () => {
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  try {
+    globalThis.SCRAPER_SETTINGS = {
+      febboxCookie: 'ckA, ui=ckB\nckC;  ',
+      febboxCookie2: 'ui=ckA',
+      febboxCookie3: 'ckD',
+      febboxCookie4: '   '
+    };
+    assert.deepEqual(sb.febCookies(), ['ckA', 'ui=ckB', 'ckC', 'ckD']);
+
+    globalThis.SCRAPER_SETTINGS = { febboxCookies: ['ckX', 'ui=ckX', 'ckY'] };
+    assert.deepEqual(sb.febCookies(), ['ckX', 'ckY']);
+
+    delete globalThis.SCRAPER_SETTINGS;
+    assert.deepEqual(sb.febCookies(), []);
+  } finally {
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});
+
+test('orderedFebCookies supports round-robin, failover, and random rotation modes', () => {
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  const prevRandom = Math.random;
+  try {
+    sb.resetCookieRotation();
+    globalThis.SCRAPER_SETTINGS = {
+      febboxCookie: 'c1',
+      febboxCookie2: 'c2',
+      febboxCookie3: 'c3',
+      cookieRotation: 'round-robin'
+    };
+    assert.deepEqual(sb.orderedFebCookies().map(x => x.cookie), ['c1', 'c2', 'c3']);
+    assert.deepEqual(sb.orderedFebCookies().map(x => x.cookie), ['c2', 'c3', 'c1']);
+    assert.deepEqual(sb.orderedFebCookies().map(x => x.cookie), ['c3', 'c1', 'c2']);
+    assert.deepEqual(sb.orderedFebCookies().map(x => x.cookie), ['c1', 'c2', 'c3']);
+
+    globalThis.SCRAPER_SETTINGS.cookieRotation = 'failover';
+    assert.deepEqual(sb.orderedFebCookies().map(x => x.cookie), ['c1', 'c2', 'c3']);
+    assert.deepEqual(sb.orderedFebCookies().map(x => x.cookie), ['c1', 'c2', 'c3']);
+
+    globalThis.SCRAPER_SETTINGS.cookieRotation = 'random';
+    Math.random = () => 0.7; // index 2 of 3
+    assert.deepEqual(sb.orderedFebCookies().map(x => x.cookie), ['c3', 'c1', 'c2']);
+  } finally {
+    Math.random = prevRandom;
+    sb.resetCookieRotation();
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});
+
+test('onSettings exposes febboxCookie2-4 and cookieRotation select', async () => {
+  const fields = await sb.onSettings();
+  for (const key of ['febboxCookie2', 'febboxCookie3', 'febboxCookie4']) {
+    const f = fields.find(x => x.key === key);
+    assert.ok(f, `${key} field present`);
+    assert.equal(f.type, 'text');
+    assert.equal(f.isPassword, true);
+  }
+  const rot = fields.find(x => x.key === 'cookieRotation');
+  assert.ok(rot, 'cookieRotation field present');
+  assert.equal(rot.type, 'select');
+  assert.equal(rot.defaultValue, 'round-robin');
+  assert.deepEqual(rot.options.map(o => o.value), ['round-robin', 'random', 'failover']);
+});
+
+test('showboxStreams rotates cookies round-robin and fails over on file_share_list and quality errors', async () => {
+  const realFetch = global.fetch;
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  const seenCookies = [];
+  const C1 = 'cookie-one-secret';
+  const C2 = 'cookie-two-secret';
+
+  try {
+    // 1) Round-robin cycles Cookie header across consecutive calls
+    sb.resetCookieRotation();
+    globalThis.SCRAPER_SETTINGS = { febboxCookie: C1, febboxCookie2: C2, cookieRotation: 'round-robin' };
+    global.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('file_share_list')) seenCookies.push(opts.headers.Cookie);
+      if (u.includes('shegu.net')) return { ok: true, status: 200, json: async () => ({ code: 0, data: [{ id: 1, box_type: 1, title: 'T' }] }) };
+      if (u.includes('share_link')) return { ok: true, status: 200, json: async () => ({ code: 0, data: { link: 'https://www.febcloud.com/s/K1' } }) };
+      if (u.includes('file_share_list')) return { ok: true, status: 200, json: async () => ({ code: 0, data: { file_list: [{ file_name: 'T.2024.1080p.mkv', fid: 'f1', is_dir: 0 }] } }) };
+      if (u.includes('video_quality_list')) return { ok: true, status: 200, json: async () => ({ html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/1.m3u8" data-quality="1080p"><span class="name">1080p</span></div>' }) };
+      return { ok: false, status: 404, json: async () => null };
+    };
+    const r1 = await sb.showboxStreams({ titles: ['T'] }, 'movie');
+    const r2 = await sb.showboxStreams({ titles: ['T'] }, 'movie');
+    assert.equal(r1[0].headers.Cookie, 'ui=' + C1);
+    assert.equal(r2[0].headers.Cookie, 'ui=' + C2);
+    assert.deepEqual(seenCookies, ['ui=' + C1, 'ui=' + C2]);
+
+    // 2) Failover when Cookie #1 fails at file_share_list
+    sb.resetCookieRotation();
+    globalThis.SCRAPER_SETTINGS = { febboxCookie: C1, febboxCookie2: C2, cookieRotation: 'failover' };
+    global.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('shegu.net')) return { ok: true, status: 200, json: async () => ({ code: 0, data: [{ id: 1, box_type: 1, title: 'T' }] }) };
+      if (u.includes('share_link')) return { ok: true, status: 200, json: async () => ({ code: 0, data: { link: 'https://www.febcloud.com/s/K1' } }) };
+      if (u.includes('file_share_list')) {
+        if (opts.headers.Cookie === 'ui=' + C1) {
+          return { ok: true, status: 200, json: async () => ({ code: -1, msg: 'Please login' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { file_list: [{ file_name: 'T.2024.1080p.mkv', fid: 'f1', is_dir: 0 }] } }) };
+      }
+      if (u.includes('video_quality_list')) return { ok: true, status: 200, json: async () => ({ html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/ok2.m3u8" data-quality="1080p"><span class="name">1080p</span></div>' }) };
+      return { ok: false, status: 404, json: async () => null };
+    };
+    const r3 = await sb.showboxStreams({ titles: ['T'] }, 'movie');
+    assert.equal(r3.length, 1);
+    assert.equal(r3[0].headers.Cookie, 'ui=' + C2);
+
+    // 3) Failover when Cookie #1 returns 0 qualities at video_quality_list
+    global.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('shegu.net')) return { ok: true, status: 200, json: async () => ({ code: 0, data: [{ id: 1, box_type: 1, title: 'T' }] }) };
+      if (u.includes('share_link')) return { ok: true, status: 200, json: async () => ({ code: 0, data: { link: 'https://www.febcloud.com/s/K1' } }) };
+      if (u.includes('file_share_list')) return { ok: true, status: 200, json: async () => ({ code: 0, data: { file_list: [{ file_name: 'T.2024.1080p.mkv', fid: 'f1', is_dir: 0 }] } }) };
+      if (u.includes('video_quality_list')) {
+        if (opts.headers.Cookie === 'ui=' + C1) {
+          return { ok: true, status: 200, json: async () => ({ code: -1, msg: 'Traffic limit reached', html: '' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/okq.m3u8" data-quality="1080p"><span class="name">1080p</span></div>' }) };
+      }
+      return { ok: false, status: 404, json: async () => null };
+    };
+    const r4 = await sb.showboxStreams({ titles: ['T'] }, 'movie');
+    assert.equal(r4.length, 1);
+    assert.equal(r4[0].headers.Cookie, 'ui=' + C2);
+
+    // 4) All cookies failing in debugMode shows cookie=yes(2) and never leaks secret
+    globalThis.SCRAPER_SETTINGS = { febboxCookie: C1, febboxCookie2: C2, cookieRotation: 'failover', debugMode: true };
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('shegu.net')) return { ok: true, status: 200, json: async () => ({ code: 0, data: [{ id: 1, box_type: 1, title: 'T' }] }) };
+      if (u.includes('share_link')) return { ok: true, status: 200, json: async () => ({ code: 0, data: { link: 'https://www.febcloud.com/s/K1' } }) };
+      if (u.includes('file_share_list')) return { ok: true, status: 200, json: async () => ({ code: -1, msg: 'Please login' }) };
+      return { ok: false, status: 404, json: async () => null };
+    };
+    const r5 = await sb.showboxStreams({ titles: ['T'] }, 'movie');
+    assert.equal(r5.length, 1);
+    assert.ok(r5[0].name.startsWith('Debug: '));
+    assert.match(r5[0].name, /cookie=yes\(2\)/);
+    assert.ok(!r5[0].name.includes(C1) && !r5[0].name.includes(C2));
+    assert.ok(!r5[0].title.includes(C1) && !r5[0].title.includes(C2));
+  } finally {
+    global.fetch = realFetch;
+    sb.resetCookieRotation();
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});
+
+/* ---------------- Expired JWT guard & remote relay cookies ---------------- */
+
+function makeTestJwt(payload) {
+  const h = Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'HS256' })).toString('base64url');
+  const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  return `${h}.${p}.sig`;
+}
+
+test('isCookieExpired detects expired JWTs and preserves valid/non-JWT cookies', () => {
+  const nowSec = 1_800_000_000;
+  const expired = makeTestJwt({ exp: nowSec - 10, data: { uid: 1 } });
+  const valid = makeTestJwt({ exp: nowSec + 3600, data: { uid: 2 } });
+  assert.equal(sb.isCookieExpired(expired, nowSec), true);
+  assert.equal(sb.isCookieExpired('ui=' + expired, nowSec), true);
+  assert.equal(sb.isCookieExpired(valid, nowSec), false);
+  assert.equal(sb.isCookieExpired('plain-cookie', nowSec), false);
+});
+
+test('onSettings exposes relayToken password field', async () => {
+  const fields = await sb.onSettings();
+  const rt = fields.find(f => f.key === 'relayToken');
+  assert.ok(rt, 'relayToken field present');
+  assert.equal(rt.type, 'text');
+  assert.equal(rt.isPassword, true);
+});
+
+test('showboxStreams fetches & caches cookies from relay /cookies and falls back to local on failure', async () => {
+  const realFetch = global.fetch;
+  const prevSettings = globalThis.SCRAPER_SETTINGS;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const REMOTE_CK = makeTestJwt({ exp: nowSec + 86400, data: { uid: 99 } });
+  const EXPIRED_REMOTE = makeTestJwt({ exp: nowSec - 86400, data: { uid: 98 } });
+  const LOCAL_CK = makeTestJwt({ exp: nowSec + 86400, data: { uid: 100 } });
+  let relayCookieCalls = 0;
+
+  try {
+    sb.resetCookieRotation();
+    globalThis.SCRAPER_SETTINGS = {
+      shareBridgeUrl: 'https://relay.example.test/index/share_link',
+      relayToken: 'test-relay-token',
+      cookieRotation: 'failover'
+    };
+    global.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u === 'https://relay.example.test/cookies') {
+        relayCookieCalls++;
+        assert.equal(opts.headers.Authorization, 'Bearer test-relay-token');
+        return { ok: true, status: 200, json: async () => ({ ok: true, cookies: [EXPIRED_REMOTE, REMOTE_CK] }) };
+      }
+      if (u.includes('shegu.net')) return { ok: true, status: 200, json: async () => ({ code: 0, data: [{ id: 1, box_type: 1, title: 'T' }] }) };
+      if (u.includes('relay.example.test/index/share_link')) return { ok: true, status: 200, json: async () => ({ code: 0, data: { link: 'https://www.febcloud.com/s/K1' } }) };
+      if (u.includes('file_share_list')) return { ok: true, status: 200, json: async () => ({ code: 0, data: { file_list: [{ file_name: 'T.2024.1080p.mkv', fid: 'f1', is_dir: 0 }] } }) };
+      if (u.includes('video_quality_list')) return { ok: true, status: 200, json: async () => ({ html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/r.m3u8" data-quality="1080p"><span class="name">1080p</span></div>' }) };
+      return { ok: false, status: 404, json: async () => null };
+    };
+    const r1 = await sb.showboxStreams({ titles: ['T'] }, 'movie');
+    assert.equal(r1.length, 1);
+    assert.equal(r1[0].headers.Cookie, 'ui=' + REMOTE_CK);
+    assert.equal(relayCookieCalls, 1);
+
+    // Second call hits 5-minute remote cache
+    const r2 = await sb.showboxStreams({ titles: ['T'] }, 'movie');
+    assert.equal(r2.length, 1);
+    assert.equal(relayCookieCalls, 1);
+
+    // Relay /cookies failure falls back to local cookie
+    sb.resetCookieRotation();
+    globalThis.SCRAPER_SETTINGS = {
+      shareBridgeUrl: 'https://relay.example.test/index/share_link',
+      relayToken: 'test-relay-token',
+      febboxCookie: LOCAL_CK,
+      cookieRotation: 'failover'
+    };
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u === 'https://relay.example.test/cookies') return { ok: false, status: 502, json: async () => null };
+      if (u.includes('shegu.net')) return { ok: true, status: 200, json: async () => ({ code: 0, data: [{ id: 1, box_type: 1, title: 'T' }] }) };
+      if (u.includes('relay.example.test/index/share_link')) return { ok: true, status: 200, json: async () => ({ code: 0, data: { link: 'https://www.febcloud.com/s/K1' } }) };
+      if (u.includes('file_share_list')) return { ok: true, status: 200, json: async () => ({ code: 0, data: { file_list: [{ file_name: 'T.2024.1080p.mkv', fid: 'f1', is_dir: 0 }] } }) };
+      if (u.includes('video_quality_list')) return { ok: true, status: 200, json: async () => ({ html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/l.m3u8" data-quality="1080p"><span class="name">1080p</span></div>' }) };
+      return { ok: false, status: 404, json: async () => null };
+    };
+    const r3 = await sb.showboxStreams({ titles: ['T'] }, 'movie');
+    assert.equal(r3.length, 1);
+    assert.equal(r3[0].headers.Cookie, 'ui=' + LOCAL_CK);
+
+    // All local cookies expired in debugMode reports clearly
+    sb.resetCookieRotation();
+    globalThis.SCRAPER_SETTINGS = { febboxCookie: EXPIRED_REMOTE, debugMode: true };
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('shegu.net')) return { ok: true, status: 200, json: async () => ({ code: 0, data: [{ id: 1, box_type: 1, title: 'T' }] }) };
+      if (u.includes('share_link')) return { ok: true, status: 200, json: async () => ({ code: 0, data: { link: 'https://www.febcloud.com/s/K1' } }) };
+      return { ok: false, status: 404, json: async () => null };
+    };
+    const r4 = await sb.showboxStreams({ titles: ['T'] }, 'movie');
+    assert.equal(r4.length, 1);
+    assert.match(r4[0].name, /all configured cookies expired/);
+    assert.match(r4[0].name, /cookie=expired/);
+  } finally {
+    global.fetch = realFetch;
+    sb.resetCookieRotation();
+    globalThis.SCRAPER_SETTINGS = prevSettings;
+  }
+});

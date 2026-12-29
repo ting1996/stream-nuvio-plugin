@@ -18,3 +18,15 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      # Secret token required to call /cookies and /health/cookies (set in Render Dashboard)
+      - key: RELAY_TOKEN
+        sync: false
+      # Comma/newline-separated FebCloud/FebBox ui cookie values (set in Render Dashboard)
+      - key: FEBBOX_COOKIES
+        sync: false
+      # Days before JWT exp to flag expiringSoon in /health/cookies (default: 30)
+      - key: ALERT_WARN_DAYS
+        value: "30"
+      # Optional Discord/Slack/generic webhook URL for /health/cookies?notify=1 alerts
+      - key: ALERT_WEBHOOK_URL
+        sync: false

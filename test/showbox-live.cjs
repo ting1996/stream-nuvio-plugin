@@ -14,10 +14,12 @@ const settings = {};
 if (cookie) settings.febboxCookie = cookie;
 if (shareBridgeUrl) settings.shareBridgeUrl = shareBridgeUrl;
 if (Object.keys(settings).length) globalThis.SCRAPER_SETTINGS = settings;
+const activeCookie = sb.febCookie();
+const cookieCount = sb.febCookies().length;
 
 (async () => {
   const kw = process.argv[2] || 'inception';
-  console.log('Config: cookie=' + (cookie ? 'configured' : 'none') +
+  console.log('Config: cookies=' + cookieCount +
     ' | shareBridgeUrl=' + sb.shareBridgeUrl() +
     ' | fallbackShareKey=' + (fallbackShareKey ? 'configured' : 'none'));
   console.log('=== 1. ShowBox Search5 (live, via plugin crypto) keyword=' + kw + ' ===');
@@ -44,15 +46,15 @@ if (Object.keys(settings).length) globalThis.SCRAPER_SETTINGS = settings;
   }
 
   if (shareKey) {
-    const cookieLabel = cookie ? 'with cookie' : 'no cookie';
+    const cookieLabel = activeCookie ? 'with cookie' : 'no cookie';
     console.log('\n=== 4. FebCloud file_share_list (' + cookieLabel + ') ===');
-    const files = await sb.febFileList(shareKey, 0, cookie);
+    const files = await sb.febFileList(shareKey, 0, activeCookie);
     console.log('  files:', Array.isArray(files) ? files.length : JSON.stringify(files).slice(0, 150));
     if (Array.isArray(files) && files.length) {
-      const vid = files.find(f => f && !f.is_dir && /\.(mp4|mkv|avi|ts)$/i.test(String(f.name)));
+      const vid = files.find(f => f && !f.is_dir && /\.(mp4|mkv|avi|ts)$/i.test(sb.fileDisplayName(f)));
       if (vid) {
         console.log('\n=== 5. FebCloud video_quality_list fid=' + vid.fid + ' (' + cookieLabel + ') ===');
-        const quals = await sb.febVideoQualities(shareKey, vid.fid, cookie);
+        const quals = await sb.febVideoQualities(shareKey, vid.fid, activeCookie);
         console.log('  qualities:', Array.isArray(quals) ? quals.length : JSON.stringify(quals).slice(0, 150));
         if (Array.isArray(quals)) quals.slice(0, 5).forEach(q => console.log('   -', q.quality || q.name, '|', String(q.url).slice(0, 70)));
       }

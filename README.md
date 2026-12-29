@@ -27,7 +27,12 @@ A FebBox `ui` cookie is required for full quality and quota (including 4K):
 1. Sign in to [febcloud.com](https://www.febcloud.com) / [febbox.com](https://www.febbox.com) (Google login works, including new accounts). Note that the plugin sends the `ui` cookie to `www.febcloud.com`, so prefer copying it from `https://www.febcloud.com` if `febbox.com` gives a different session.
 2. Open DevTools (`F12`) → **Application** → **Cookies** → `https://www.febcloud.com` (or `https://www.febbox.com`) and copy the value of the **`ui`** cookie.
 3. Do not log out (keeps the session token valid). In Nuvio, open **Settings → Plugins → Stream Nuvio Plugin → ShowBox / FebBox (4K international) → ⚙️ Settings**:
-   - **FebBox / FebCloud Cookie (ui)**: paste the `ui` cookie value (both raw value and `ui=...` prefix are accepted — the plugin normalizes it automatically).
+   - **FebBox / FebCloud Cookie #1** *(or comma/newline list)*: paste one `ui` cookie value, or multiple cookies separated by commas/newlines (both raw value and `ui=...` prefix are accepted and deduplicated automatically).
+   - **FebBox / FebCloud Cookie #2–#4** *(optional)*: separate slots for additional accounts so you can spread quota and fail over automatically if one cookie expires or runs out of quota.
+   - **Cookie Rotation Mode**:
+     - `Round-robin` *(default)*: cycles through cookies across requests and fails over to the next cookie on error/empty qualities.
+     - `Random`: picks a starting cookie randomly and fails over to the remaining cookies.
+     - `Failover only`: always tries Cookie #1 first and only falls back to #2–#4 if it fails.
    - **Share Bridge Relay URL** *(optional)*: the default bridge (`https://www.showbox.media/index/share_link`) is Cloudflare-challenged on some networks; the plugin already falls back to a direct-to-origin endpoint automatically. If both are blocked on your network, point this at a relay you control that can reach `showbox.media` (it is tried before the default bridge; an origin-only value like `https://mirror.example.com` gets `/index/share_link` appended automatically). See **Cloudflare Bridge & Bypass Layers** below.
 
 ## Flow
@@ -90,6 +95,27 @@ Note the free plan spins down after ~15 min idle, so the first request after idl
 pays a ~30–60 s cold start; use a paid instance or an external keep-alive ping if
 that matters. Any host that can run Docker works the same way (VPS, Railway,
 Fly.io, a Raspberry Pi, …) — or run it without Docker via `npm start`.
+
+### Central Cookie Manager & Health Checker (Render)
+
+Instead of updating cookies separately on every TV/phone once a year, store them once in your Render relay:
+
+1. In Render Dashboard → your service → **Environment**, set:
+   - `RELAY_TOKEN` — a long random secret (required; `/cookies` and `/health/cookies` return `503` if unset).
+   - `FEBBOX_COOKIES` — one or more `ui` cookies separated by commas or newlines (also accepts `FEBBOX_COOKIE`, `FEBBOX_COOKIE_2`..`_4`).
+   - `ALERT_WARN_DAYS` *(optional, default `30`)* — days before JWT expiration to flag `expiringSoon`.
+   - `ALERT_WEBHOOK_URL` *(optional)* — Discord/Slack/generic webhook URL for `?notify=1` alerts.
+2. In Nuvio → **ShowBox / FebBox → ⚙️ Settings**, set:
+   - **Share Bridge Relay URL**: `https://<your-render-service>.onrender.com/index/share_link`
+   - **Relay Auth Token**: the same `RELAY_TOKEN` value (cached 5 min on-device; merges with and falls back to any local cookie slots).
+3. Monitor cookie validity (never returns raw cookie strings or tokens):
+   ```bash
+   curl -H "Authorization: Bearer YOUR_RELAY_TOKEN" \
+     "https://<your-render-service>.onrender.com/health/cookies?strict=1&notify=1"
+   ```
+   - `?refresh=1` bypasses the 5-minute health cache.
+   - `?strict=1` returns HTTP `503` when any cookie is invalid, revoked, or expiring soon (great for UptimeRobot / Cron-job.org).
+   - `?notify=1` posts a sanitized alert summary to `ALERT_WEBHOOK_URL` when unhealthy.
 
 **Why not Cloudflare Workers?** Workers are event-driven (no listening sockets), so the
 script can't run as-is — and a Worker rewrite can't do the origin-direct trick either:
