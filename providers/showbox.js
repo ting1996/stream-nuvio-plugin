@@ -558,33 +558,39 @@ function formatErr(e) {
   return msg;
 }
 
-// One bridge endpoint attempt. Returns { key, error } — never throws.
+// One bridge endpoint attempt. Returns { key, error, noShare } — never throws.
+// noShare=true means the backend answered authoritatively (code=1 success, no link):
+// the title simply has no FebBox share yet — not a network/CF failure.
 async function fetchBridgeEndpoint(ep) {
   try {
     var res = await fetch(ep.url, { headers: ep.headers });
     if (!res.ok) {
       // Cloudflare challenge pages come back as 403 + HTML; res.json() would throw.
-      return { key: null, error: 'HTTP ' + res.status + ' (' + ep.url + ')' };
+      return { key: null, error: 'HTTP ' + res.status + ' (' + ep.url + ')', noShare: false };
     }
     var data = await res.json();
     var link = data && data.data && data.data.link;
     if (!link) {
+      var noShare = !!(data && data.code === 1);
       var detail = '';
       if (data && (data.code != null || data.msg)) {
         detail = ' code=' + data.code + (data.msg ? ' msg=' + data.msg : '');
       }
-      return { key: null, error: 'no link in response' + detail + ' (' + ep.url + ')' };
+      return { key: null, error: 'no link in response' + detail + ' (' + ep.url + ')', noShare: noShare };
     }
     var parts = String(link).split('/');
     var key = parts[parts.length - 1] || null;
-    return key ? { key: key, error: null } : { key: null, error: 'empty link (' + ep.url + ')' };
+    return key ? { key: key, error: null, noShare: false } : { key: null, error: 'empty link (' + ep.url + ')', noShare: false };
   } catch (e) {
-    return { key: null, error: formatErr(e) + ' (' + ep.url + ')' };
+    return { key: null, error: formatErr(e) + ' (' + ep.url + ')', noShare: false };
   }
 }
 
 // Bridge: ShowBox id -> FebBox share key. showbox.media is Cloudflare-challenged on many
 // networks, so try each endpoint layer (relay -> default -> origin) until one succeeds.
+// A layer that gets an authoritative "success, no link" answer stops the search early:
+// the backend has no share for this title (content not uploaded yet), and blocked layers
+// could not answer differently anyway.
 async function showboxShareKey(id, boxType, diag) {
   var endpoints = shareBridgeEndpoints(id, boxType);
   var failures = [];
@@ -598,6 +604,13 @@ async function showboxShareKey(id, boxType, diag) {
       }
       if (ep.label !== 'default') console.log('ShowBox: share bridge resolved via ' + ep.label + ' layer');
       return result.key;
+    }
+    if (result.noShare) {
+      var noShareErr = 'ShowBox has no FebBox share for this title yet (id=' + id + ', type=' + boxType +
+        ') — the catalog entry exists but the files are not uploaded/linked; retry later';
+      if (diag) { diag.error = noShareErr; diag.noShare = true; }
+      console.warn('ShowBox: ' + noShareErr);
+      return null;
     }
     failures.push(ep.label + ': ' + result.error);
     console.warn('ShowBox: share bridge [' + ep.label + '] failed — ' + result.error);

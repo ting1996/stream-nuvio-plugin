@@ -346,6 +346,51 @@ test('showboxShareKey falls back to the origin layer when the default bridge is 
   }
 });
 
+test('showboxShareKey stops early with a clear diagnostic when the backend authoritatively has no share', async () => {
+  const realFetch = global.fetch;
+  const realWarn = console.warn;
+  const calls = [];
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(' '));
+  // Exactly what the live origin returns for a catalog entry without uploaded files
+  // (observed for Harry Potter 2026, id=23367&type=2): {"code":1,"msg":"success","data":{"link":""}}
+  global.fetch = async (url, opts) => {
+    calls.push(String(url));
+    return { ok: true, status: 200, json: async () => ({ code: 1, msg: 'success', data: { link: '' } }) };
+  };
+  try {
+    const diag = {};
+    const key = await sb.showboxShareKey(23367, 2, diag);
+    assert.equal(key, null);
+    assert.equal(diag.noShare, true);
+    assert.match(diag.error, /no FebBox share for this title yet/);
+    assert.match(diag.error, /id=23367/);
+    assert.equal(calls.length, 1, 'must not waste attempts on layers that cannot answer differently');
+    assert.ok(warnings.some(w => w.includes('no FebBox share')), 'clear warning logged');
+  } finally {
+    global.fetch = realFetch;
+    console.warn = realWarn;
+  }
+});
+
+test('fetchBridgeEndpoint does not classify non-success responses as noShare', async () => {
+  const realFetch = global.fetch;
+  try {
+    // code=0 error shape (e.g. missing params) -> generic failure, layers keep trying
+    global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ code: 0, msg: 'not id or type' }) });
+    const r1 = await sb.fetchBridgeEndpoint({ label: 'default', url: 'https://x/index/share_link', headers: {} });
+    assert.equal(r1.noShare, false);
+    assert.equal(r1.key, null);
+    // HTTP error -> generic failure
+    global.fetch = async () => ({ ok: false, status: 403, json: async () => { throw new Error('html'); } });
+    const r2 = await sb.fetchBridgeEndpoint({ label: 'default', url: 'https://x/index/share_link', headers: {} });
+    assert.equal(r2.noShare, false);
+    assert.match(r2.error, /HTTP 403/);
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
 test('showboxShareKey returns null with aggregated per-layer diagnostics when every layer fails', async () => {
   const realFetch = global.fetch;
   const realWarn = console.warn;
