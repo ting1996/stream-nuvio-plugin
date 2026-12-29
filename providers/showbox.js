@@ -839,7 +839,8 @@ async function showboxStreams(info, type, season, episode) {
     var dirs = fileList.filter(function (f) { return f && f.is_dir; });
     var seasonDir = null;
     for (var di = 0; di < dirs.length; di++) {
-      if (String(dirs[di].name).indexOf(String(sNum)) >= 0 || /season|mua/i.test(String(dirs[di].name))) { seasonDir = dirs[di]; break; }
+      var dirName = fileDisplayName(dirs[di]);
+      if (dirName.indexOf(String(sNum)) >= 0 || /season|mua/i.test(dirName)) { seasonDir = dirs[di]; break; }
     }
     if (seasonDir) {
       var subDiag = {};
@@ -847,15 +848,15 @@ async function showboxStreams(info, type, season, episode) {
       if (Array.isArray(sub)) {
         var eNum = parseInt(episode, 10) || 1;
         targetFiles = sub.filter(function (f) {
-          return f && !f.is_dir && /\.(mp4|mkv|avi|ts|m2ts|mov)$/i.test(String(f.name)) && episodeMatches(f, eNum);
+          return f && !f.is_dir && /\.(mp4|mkv|avi|ts|m2ts|mov)$/i.test(fileDisplayName(f)) && episodeMatches(f, eNum);
         });
-        if (!targetFiles.length) targetFiles = sub.filter(function (f) { return f && !f.is_dir && /\.(mp4|mkv|avi|ts)$/i.test(String(f.name)); });
+        if (!targetFiles.length) targetFiles = sub.filter(function (f) { return f && !f.is_dir && /\.(mp4|mkv|avi|ts)$/i.test(fileDisplayName(f)); });
       }
     } else {
-      targetFiles = fileList.filter(function (f) { return f && !f.is_dir && /\.(mp4|mkv|avi|ts)$/i.test(String(f.name)); });
+      targetFiles = fileList.filter(function (f) { return f && !f.is_dir && /\.(mp4|mkv|avi|ts)$/i.test(fileDisplayName(f)); });
     }
   } else {
-    targetFiles = fileList.filter(function (f) { return f && !f.is_dir && /\.(mp4|mkv|avi|ts|mov)$/i.test(String(f.name)); });
+    targetFiles = fileList.filter(function (f) { return f && !f.is_dir && /\.(mp4|mkv|avi|ts|mov)$/i.test(fileDisplayName(f)); });
   }
   if (!targetFiles.length) return debugStream('no video files in share' + cookieFlag);
 
@@ -886,8 +887,18 @@ async function showboxStreams(info, type, season, episode) {
   return streams;
 }
 
+// FebCloud's file_share_list returns the display name as `file_name` (the live API
+// field); older/other variants used `name`. Accept either so video filtering works
+// against the real endpoint instead of matching on undefined.
+function fileDisplayName(file) {
+  if (!file) return '';
+  if (file.file_name != null) return String(file.file_name);
+  if (file.name != null) return String(file.name);
+  return '';
+}
+
 function episodeMatches(file, epNum) {
-  var name = String(file.name || '');
+  var name = fileDisplayName(file);
   var m = name.match(/(?:EP?|Episode|Tập|E)[\s._-]*(\d{1,3})/i);
   if (m) return parseInt(m[1], 10) === epNum;
   var num = name.match(/(\d{1,3})(?:\D|$)/);
@@ -964,6 +975,7 @@ if (typeof module !== 'undefined' && module.exports) {
     parseFileQualities: parseFileQualities,
     qualityFromLabel: qualityFromLabel,
     episodeMatches: episodeMatches,
+    fileDisplayName: fileDisplayName,
     showboxRequest: showboxRequest,
     showboxSearch: showboxSearch,
     showboxMovieDetail: showboxMovieDetail,

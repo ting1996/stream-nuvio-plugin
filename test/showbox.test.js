@@ -47,13 +47,22 @@ test('qualityFromLabel maps known labels', () => {
   assert.equal(sb.qualityFromLabel('something-else'), '');
 });
 
-/* ---------------- episodeMatches ---------------- */
+/* ---------------- episodeMatches & fileDisplayName ---------------- */
+
+test('fileDisplayName prefers the live API field file_name and falls back to name', () => {
+  assert.equal(sb.fileDisplayName({ file_name: 'Real.2010.mkv', name: 'Legacy.2010.mkv' }), 'Real.2010.mkv');
+  assert.equal(sb.fileDisplayName({ name: 'Legacy.2010.mkv' }), 'Legacy.2010.mkv');
+  assert.equal(sb.fileDisplayName({}), '');
+  assert.equal(sb.fileDisplayName(null), '');
+});
 
 test('episodeMatches detects episode numbers in filenames', () => {
+  assert.equal(sb.episodeMatches({ file_name: 'Show.S01E01.1080p.mkv' }, 1), true);
+  assert.equal(sb.episodeMatches({ file_name: 'Show.S01E02.1080p.mkv' }, 1), false);
+  assert.equal(sb.episodeMatches({ file_name: 'Show - Episode 3.mkv' }, 3), true);
+  assert.equal(sb.episodeMatches({ file_name: 'Movie.2010.1080p.BluRay.mkv' }, 1), false);
+  // legacy `name` field still supported via the defensive fallback
   assert.equal(sb.episodeMatches({ name: 'Show.S01E01.1080p.mkv' }, 1), true);
-  assert.equal(sb.episodeMatches({ name: 'Show.S01E02.1080p.mkv' }, 1), false);
-  assert.equal(sb.episodeMatches({ name: 'Show - Episode 3.mkv' }, 3), true);
-  assert.equal(sb.episodeMatches({ name: 'Movie.2010.1080p.BluRay.mkv' }, 1), false);
 });
 
 /* ---------------- Integration: full movie flow (mocked) ---------------- */
@@ -94,7 +103,7 @@ test('showboxStreams resolves a movie end-to-end (search -> bridge -> FebCloud) 
   const routes = [
     { match: 'shegu.net', res: { code: 0, msg: '', total: 1, data: [{ id: 4059, box_type: 1, title: 'Inception' }] } },
     { match: 'showbox.media/index/share_link', res: { code: 0, data: { link: 'https://www.febbox.com/s/ABC123xyz' } } },
-    { match: 'file_share_list', res: { code: 0, data: { file_list: [{ name: 'Inception.2010.1080p.BluRay.x264.mkv', fid: '111222', is_dir: 0 }] } } },
+    { match: 'file_share_list', res: { code: 0, data: { file_list: [{ file_name: 'Inception.2010.1080p.BluRay.x264.mkv', fid: '111222', is_dir: 0 }] } } },
     { match: 'video_quality_list', res: QUALITY_HTML }
   ];
   global.fetch = mockFetch(routes, calls);
@@ -165,7 +174,7 @@ test('getStreams resolves a TMDB id end-to-end (TMDB title -> ShowBox -> bridge 
     { match: 'api.themoviedb.org', res: { title: 'Kẻ Đánh Cắp Giấc Mơ', original_title: 'Inception', release_date: '2010-07-15' } },
     { match: 'shegu.net', res: { code: 0, data: [{ id: 4059, box_type: 1, title: 'Inception' }] } },
     { match: 'showbox.media/index/share_link', res: { code: 0, data: { link: 'https://www.febbox.com/s/ENTRY123' } } },
-    { match: 'file_share_list', res: { code: 0, data: { file_list: [{ name: 'Inception.2010.1080p.BluRay.mkv', fid: 'f1', is_dir: 0 }] } } },
+    { match: 'file_share_list', res: { code: 0, data: { file_list: [{ file_name: 'Inception.2010.1080p.BluRay.mkv', fid: 'f1', is_dir: 0 }] } } },
     { match: 'video_quality_list', res: { html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/1080.m3u8" data-quality="1080p"><span class="name">1080p</span><span class="speed"><span>x</span></span><span class="size">3.6 GB</span></div>' } }
   ];
   global.fetch = mockFetch(routes, calls);
@@ -427,7 +436,7 @@ test('getStreams uses SCRAPER_SETTINGS.tmdbApiKey fallback when global TMDB_API_
     { match: 'api.themoviedb.org', res: { title: 'Inception', original_title: 'Inception', release_date: '2010-07-15' } },
     { match: 'shegu.net', res: { code: 0, data: [{ id: 4059, box_type: 1, title: 'Inception' }] } },
     { match: 'showbox.media/index/share_link', res: { code: 0, data: { link: 'https://www.febcloud.com/s/FALLBACK1' } } },
-    { match: 'file_share_list', res: { code: 0, data: { file_list: [{ name: 'Inception.2010.mkv', fid: 'f1', is_dir: 0 }] } } },
+    { match: 'file_share_list', res: { code: 0, data: { file_list: [{ file_name: 'Inception.2010.mkv', fid: 'f1', is_dir: 0 }] } } },
     { match: 'video_quality_list', res: { html: '<div class="file_quality" data-url="https://cdn.febcloud.com/v/1080.m3u8" data-quality="1080p"><span class="name">1080p</span></div>' } }
   ], calls);
   try {
